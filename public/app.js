@@ -82,7 +82,7 @@ const STAGES = {
 const stageLabel = p => STAGES[p] || p || '未开始';
 const mm = 'YYYY-MM';
 let state = { view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false,
-  config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, amapKeyConfigured: false }, geo: null,
+  config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, autoSyncEnabled: false, amapKeyConfigured: false }, geo: null,
   map: null, selectedTripId: '', tripFilter: 'all', tripDate: { y: 'all', m: 'all', d: 'all' },
   fpFilter: { y: 'all', m: 'all', d: 'all' }, fpSelectedDays: null,
   trackCache: new Map(), extremes: null };
@@ -730,7 +730,7 @@ async function render() {
       </div>
       <div class="card">
         <div class="card-head"><h3>小米充电统计 · 费用 · 家充桩</h3><span class="card-meta">${esc(ceStatusLine)}</span></div>
-        <p class="note">只读接口：官方月/年充电统计与估算费用、电价配置、公共充电订单、小米家用充电桩及充电会话。仅点击下面按钮时请求小米，不会加入每小时自动同步；请勿频繁点击。</p>
+        <p class="note">只读接口：官方月/年充电统计与估算费用、电价配置、公共充电订单、小米家用充电桩及充电会话。仅点击下面按钮时请求小米，不属于自动同步；请勿频繁点击。</p>
         <div class="toolbar"><button id="ceRefresh" class="btn primary" type="button">拉取充电统计 / 费用 / 家充桩</button><span class="hint">${ces ? `已保存 ${ces.errorCount ? '（有 ' + ces.errorCount + ' 项失败）' : ''}` : '尚未拉取'}</span></div>
         ${ceErrors}
       </div>
@@ -1101,6 +1101,7 @@ async function render() {
     ]);
     if (seq !== renderSeq) return;
     const lastSync = fmtSync(s.cursor?.lastOk || s.cursor?.lastRun);
+    const autoSync = !!state.config.autoSyncEnabled;
     const totalRecords = (V.counts || []).reduce((n, x) => n + Number(x.n || 0), 0);
     const countTags = (V.counts || []).map(x => `<span class="tag"><span>${esc(x.source)}</span><b>${esc(x.n)}</b></span>`).join('');
     const opts = ['', ...new Set(state.records.map(r => r.source))].map(x => `<option value="${esc(x)}" ${state.source === x ? 'selected' : ''}>${esc(x || '全部接口')}</option>`).join('');
@@ -1120,11 +1121,12 @@ async function render() {
             ${infoCard('最后同步', lastSync)}
             ${infoCard('当前阶段', stageLabel(s.cursor?.phase))}
             ${infoCard('原始记录', totalRecords, { unit: '条' })}
-            ${infoCard('自动同步', '每小时')}
+            ${infoCard('自动同步', autoSync ? '已开启' : '已关闭（仅手动）')}
           </div>
+          <div class="toolbar"><button id="autoSyncToggle" class="btn ${autoSync ? 'primary' : ''}" type="button">${autoSync ? '自动同步：已开启（点击关闭）' : '自动同步：已关闭（点击开启）'}</button></div>
           <div class="tag-row">${countTags || '<span class="muted">暂无原始记录</span>'}</div>
           <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
-          <p class="note">Cron 每小时自动推进，按主键去重补拉缺失历史。${s.cursor?.lastError ? '上次异常：' + esc(s.cursor.lastError) : ''}</p>
+          <p class="note">自动同步默认关闭：只有点击左上角菜单「立即同步」或充电页的手动按钮才会请求小米。开启后本地服务默认每 60 分钟自动推进一轮（开启后约 30 秒内检查并开始）；Cloudflare 部署还需按 wrangler.toml 注释额外启用 Cron。${s.cursor?.lastError ? '上次异常：' + esc(s.cursor.lastError) : ''}</p>
         </div>
       </div>
       <div class="card"><h3>原始记录浏览器（小米原格式）</h3>
@@ -1167,6 +1169,19 @@ async function render() {
         toast(r.mapEnabled ? '地图已开启' : '地图已关闭');
         await render();
       } catch (e) { $('#mapMsg').textContent = e.message; }
+    };
+    const autoSyncToggle = $('#autoSyncToggle');
+    if (autoSyncToggle) autoSyncToggle.onclick = async () => {
+      autoSyncToggle.disabled = true;
+      try {
+        const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ autoSyncEnabled: !state.config.autoSyncEnabled }) });
+        state.config.autoSyncEnabled = !!r.autoSyncEnabled;
+        toast(state.config.autoSyncEnabled ? '自动同步已开启' : '自动同步已关闭，此后仅手动同步');
+        await render();
+      } catch (e) {
+        toast('设置自动同步失败：' + e.message);
+        autoSyncToggle.disabled = false;
+      }
     };
     $('#replayToggle').onclick = async () => {
       $('#mapMsg').textContent = '';

@@ -1,10 +1,10 @@
 # xiaomiev-cf
 
-个人自用的小米汽车数据台账，部署在 **Cloudflare Workers 免费档**（Static Assets + D1 + Cron），采用独立实现的前后端代码与自有视觉风格。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
+个人自用的小米汽车数据台账，部署在 **Cloudflare Workers 免费档**（Static Assets + D1 + 可选 Cron），采用独立实现的前后端代码与自有视觉风格。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
 
 - **无服务器**：无需自购服务器或数据库，Workers 免费额度即可运行。
 - **原始格式留档**：小米接口返回的每个对象存为 D1 一行 `raw_json`，不裁剪字段，可随时重算统计。
-- **自动补齐历史**：Cron 每小时按游标分批推进同步，逐条去重（UPSERT），贴合免费档 10ms CPU 限制。
+- **手动同步 / 可选自动补齐历史**：默认只在点击「立即同步」时按游标分批推进，逐条去重（UPSERT）；自动同步是可选项且默认关闭，需在设置页显式开启。
 - **凭据加密**：小米登录凭据经 AES-GCM 加密后存入 D1，密钥来自 Worker Secret；任何令牌、密码、账号信息均不入库。
 
 > 接口与字段说明见 **[docs/XIAOMI_API.md](docs/XIAOMI_API.md)**。
@@ -29,7 +29,7 @@
 - **充电**：快充 / 慢充筛选、月度充电量柱状图与充电记录列表。
 - **充电（扩展）**：手动拉取小米官方的月/年充电统计与估算费用、充电电价配置、公共充电订单（实付/积分/卡券抵扣）、小米家用充电桩详情与近一年充电会话（低频只读，单独存库）。
 - **能效**：月度统计卡片（最新在前）与里程趋势，并展示原版未用的智驾细分（高速/城市 NOA、基础辅助、自动泊车/代客泊车、智驾时长）、能耗构成、燃油/里程结构和单次最久；基于行程详情计算「行程之最」（单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达、最高速度、最快 / 最慢均速），点击卡片跳转对应行程。行程详情额外显示总耗电、怠速耗电、LCC、NOA 时长占比等字段。
-- **车况**：24 项实时状态分组卡片（电量与续航、空调与座舱、门锁与车窗、四轮胎压 kPa、车辆状态），支持手动同步与自动同步。
+- **车况**：24 项实时状态分组卡片（电量与续航、空调与座舱、门锁与车窗、四轮胎压 kPa、车辆状态），支持手动同步；自动同步默认关闭，可在设置页自行开启。
 - **原始记录与导出**：内置原始记录浏览器与全量 JSON 导出；可在设置页管理账号密码与地图引擎。
 - **主题与地图**：深色 / 浅色主题切换；地图随主题适配。默认 Leaflet + 高德公开瓦片（免 Key），可选高德官方 JS API 2.0。
 
@@ -87,7 +87,7 @@ npx wrangler secret put AUTH_SECRET
 # npx wrangler secret put AMAP_KEY
 # npx wrangler secret put AMAP_SECURITY_CODE
 
-# 5. 部署（包含静态资源与每小时同步的 Cron 触发器）
+# 5. 部署（静态资源 + Worker；默认不配置 Cron 触发器，自动同步默认关闭）
 npx wrangler deploy
 ```
 
@@ -97,7 +97,7 @@ npx wrangler deploy
 
 1. 打开部署得到的地址，用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录。
 2. 进入「设置」→「小米账号」→ 生成二维码 → 用小米汽车 App 扫码并确认设备。
-3. 回到总览点击「同步」，等待 Cron 或手动同步逐步补齐历史数据；行程详情与轨迹会按游标自后续同步补齐。
+3. 回到总览点击「立即同步」逐步补齐历史数据（可多点几次）；如确实需要自动推进，可在设置页开启「自动同步」，并按 wrangler.toml 注释额外启用 Cron。行程详情与轨迹会按游标自后续同步补齐。
 4. 如不再使用，可在设置页退出登录或重置小米绑定。
 
 ### 忘记管理密码
@@ -119,7 +119,7 @@ CLOUDFLARE_API_TOKEN="<令牌>" AUTH_SECRET="<部署时的 AUTH_SECRET>" \
 
 - **CPU 限制**：每次同步按游标分步推进，单次最多约 6 个子请求，避免超过 Workers Free 10ms CPU 限制。
 - **存储**：全部原始数据逐条存 D1（免费档 5GB），不依赖 R2。
-- **定时触发**：`wrangler.toml` 已配置 `crons = ["0 * * * *"]`，每小时自动推进同步；也可在页面手动触发。
+- **自动同步（可选，默认关闭）**：`wrangler.toml` 默认**没有** Cron 触发器；只有网页「设置 → 自动同步」显式开启后，Worker 的 `scheduled` 才会执行同步。Cloudflare 部署若想启用，还需按 `wrangler.toml` 内注释恢复 `[triggers] crons`。手动「立即同步」不受该开关影响，始终可用。
 
 ## 目录结构
 
@@ -146,7 +146,7 @@ xiaomiev-cf/
 │   ├── constants.js         # 接口清单与车况 iid 字典
 │   └── crypto.js            # 凭据加密与摘要
 ├── .env.example             # 环境变量说明
-├── wrangler.toml            # Workers / D1 / Cron 配置
+├── wrangler.toml            # Workers / D1 / 可选 Cron 配置
 ├── LICENSE
 └── README.md
 ```

@@ -17,9 +17,10 @@ migrations_dir = "schema"
 # 说明：不依赖 R2，全部原始数据逐条保存在 D1（免费档 5GB），
 # 避免账号未开通 R2 导致部署失败；无需额外开通任何付费服务。
 
-# Cron：每小时自动补拉缺失历史（免费档 10ms CPU/次，靠游标分步推进）
-[triggers]
-crons = ["0 * * * *"]
+# 自动同步默认关闭：仅手动点击同步，不配置 Cron 触发器。
+# 如确实想在 Cloudflare 上自动运行：先到网页「设置」显式开启「自动同步」，再去掉下面两行注释。
+# [triggers]
+# crons = ["0 * * * *"]
 
 # 说明：以下为 Secret，绝不写入本文件，通过 `wrangler secret put` 设置：
 #   ADMIN_PASSWORD      —— 管理端登录密码

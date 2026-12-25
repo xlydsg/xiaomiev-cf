@@ -301,6 +301,8 @@ test('同步增量补拉：近 7 天行程与当月充电每次周期重拉、�
   assert.ok(chg2, '当月新增充电记录 chg-2 应被补入');
 
   // 并发测试：后台定时同步与页面手动同步同时发起，验证严格串行不重叠
+  // 自动同步默认关闭，这里先显式开启，让 runScheduledOnce 真正执行同步任务
+  await s.env.DB.prepare("INSERT INTO settings (key,value,updated_at) VALUES ('auto_sync_enabled','1','test') ON CONFLICT(key) DO UPDATE SET value='1'").run();
   for (let round = 0; round < 3; round++) {
     await Promise.all([
       s.runScheduledOnce('concurrent-test-' + round),
@@ -625,4 +627,80 @@ test('充电扩展：统计/费用/家充桩/公共订单只读落库、视图�
   assert.equal(third.status.counts.price, 1, '其它接口应继续成功');
   assert.equal(third.status.counts.piles, 1);
   failMonthStats = false;
+});
+
+test('自动同步默认关闭：不联网不触发；设置页开启后才定时触发，关闭后停止；手动接口始终可用', async (t) => {
+  const realFetch = globalThis.fetch;
+  const s = await startLocalServer({
+    port: 0, host: '127.0.0.1', dbPath: path.join(tmpDir, 'auto-sync-optional-test.db'),
+    envFilePath: null, credentials: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD, AUTH_SECRET },
+    log: false, intervalMs: 800, autoSyncCheckMs: 25,
+  });
+  t.after(async () => { globalThis.fetch = realFetch; await s.close(); });
+  const base = `http://127.0.0.1:${s.port}`;
+  let externalFetchAttempts = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith(base + '/')) return realFetch(input, init);
+    externalFetchAttempts++;
+    throw new Error('默认关闭/关闭后不应访问外部（含小米）接口：' + url);
+  };
+
+  const login = await fetch(base + '/api/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = cookieHeader(login.headers.get('set-cookie'));
+  const getJson = async (path) => (await fetch(base + path, { headers: { Cookie: cookie } })).json();
+  const postJson = async (path, body) => (await fetch(base + path, {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })).json();
+
+  // 1) 默认（数据库没有 auto_sync_enabled 行）：配置显示关闭，检查器 tick 多次也不触发任何同步，不访问外网
+  const cfgDefault = await getJson('/api/config');
+  assert.equal(cfgDefault.autoSyncEnabled, false, '自动同步默认必须关闭');
+  await sleep(160);
+  assert.equal(s.getStats().scheduledRuns, 0, '默认关闭时 ticker 不应触发同步');
+  assert.equal(externalFetchAttempts, 0, '默认关闭时不得发起任何外部请求');
+
+  // 2) Worker scheduled 同样受设置保护：关闭时直接返回，不创建主同步游标/不发请求
+  const pending = [];
+  await worker.scheduled({ cron: '0 * * * *' }, s.env, { waitUntil(p) { pending.push(p); } });
+  await Promise.all(pending);
+  const cursorAfterDisabledCron = await s.env.DB.prepare("SELECT COUNT(*) AS n FROM sync_state WHERE key='sync_cursor'").first();
+  assert.equal(cursorAfterDisabledCron.n, 0, '未开启时 Worker scheduled 不应真正执行 syncStep');
+  assert.equal(externalFetchAttempts, 0);
+
+  // 3) 手动同步入口不依赖自动同步开关：仍会执行（本测试没有保存小米凭据，因此会快速返回未绑定错误）
+  const manual = await fetch(base + '/api/sync', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(manual.status, 500);
+  const manualBody = await manual.json();
+  assert.match(manualBody.error, /未绑定小米账号/);
+
+  // 4) 在设置页显式开启：配置变 true；ticker 在 1 秒内触发一次后台同步
+  const on = await postJson('/api/settings', { autoSyncEnabled: true });
+  assert.equal(on.ok, true);
+  assert.equal(on.autoSyncEnabled, true);
+  assert.equal((await getJson('/api/config')).autoSyncEnabled, true);
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && s.getStats().scheduledRuns < 1) await sleep(20);
+  assert.ok(s.getStats().scheduledRuns >= 1, '开启后后台检查器应触发同步');
+  assert.equal(externalFetchAttempts, 0, '没有保存小米凭据时 syncStep 应在本地就停止，不访问外网');
+
+  // 5) 不到间隔不会重复触发（intervalMs=800ms）
+  const runsAfterFirst = s.getStats().scheduledRuns;
+  await sleep(180);
+  assert.equal(s.getStats().scheduledRuns, runsAfterFirst, '未到间隔不应重复触发');
+
+  // 6) 关闭后不再触发，并保存为关闭
+  const off = await postJson('/api/settings', { autoSyncEnabled: false });
+  assert.equal(off.autoSyncEnabled, false);
+  await sleep(60);
+  const runsAfterOff = s.getStats().scheduledRuns;
+  await sleep(220);
+  assert.equal(s.getStats().scheduledRuns, runsAfterOff, '关闭自动同步后 ticker 不应再触发');
+  assert.equal((await getJson('/api/config')).autoSyncEnabled, false);
+  const stored = await s.env.DB.prepare("SELECT value FROM settings WHERE key='auto_sync_enabled'").first();
+  assert.equal(stored.value, '0');
 });

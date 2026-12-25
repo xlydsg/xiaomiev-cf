@@ -23,6 +23,12 @@ const cookieBase = env => `HttpOnly;${env?.LOCAL_HTTP === '1' ? '' : ' Secure;'}
 const clearCookie = env => `${SESSION_COOKIE}=; ${cookieBase(env)}; Max-Age=0`;
 const setCookie = (env, token) => `${SESSION_COOKIE}=${token}; ${cookieBase(env)}; Max-Age=604800`;
 
+// 自动同步必须由用户在设置里显式开启；没有该设置行时一律视为关闭（仅手动同步）。
+async function isAutoSyncEnabled(env) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key='auto_sync_enabled'").first();
+  return row?.value === '1';
+}
+
 // 管理账号：用户名来自 D1 settings.admin_username 或 Secret ADMIN_USERNAME（默认 admin）
 // 密码摘要 = SHA256(AUTH_SECRET + ':' + 用户名 + ':' + 明文)，永不存明文
 // 兼容 v0.4~v0.5 旧摘要 SHA256(AUTH_SECRET + ':' + 明文) 与初始 Secret 密码
@@ -76,33 +82,37 @@ async function handleApi(request, env, url) {
 
   // 地图与展示配置：Key 仅来自 Worker Secret，绝不入库；未配置时前端降级免 Key 瓦片
   if (path === '/api/config') {
-    const [en, prov, rep] = await Promise.all([
+    const [en, prov, rep, auto] = await Promise.all([
       env.DB.prepare("SELECT value FROM settings WHERE key='map_enabled'").first(),
       env.DB.prepare("SELECT value FROM settings WHERE key='map_provider'").first(),
       env.DB.prepare("SELECT value FROM settings WHERE key='replay_enabled'").first(),
+      env.DB.prepare("SELECT value FROM settings WHERE key='auto_sync_enabled'").first(),
     ]);
     return json({
       mapEnabled: en ? en.value !== '0' : true,
       mapProvider: prov?.value === 'amap' ? 'amap' : 'tiles',
       replayEnabled: !!rep && rep.value === '1',
+      autoSyncEnabled: auto?.value === '1',
       amapKeyConfigured: !!env.AMAP_KEY,
       amapKey: env.AMAP_KEY || '',
       amapSecurityCode: env.AMAP_SECURITY_CODE || '',
     });
   }
   if (path === '/api/settings' && request.method === 'POST') {
-    const { mapEnabled, mapProvider, replayEnabled } = await request.json().catch(() => ({}));
+    const { mapEnabled, mapProvider, replayEnabled, autoSyncEnabled } = await request.json().catch(() => ({}));
     const ts = new Date().toISOString();
     const items = [];
     if (mapEnabled !== undefined) items.push(['map_enabled', mapEnabled ? '1' : '0']);
     if (mapProvider !== undefined) items.push(['map_provider', mapProvider === 'amap' ? 'amap' : 'tiles']);
     if (replayEnabled !== undefined) items.push(['replay_enabled', replayEnabled ? '1' : '0']);
+    if (autoSyncEnabled !== undefined) items.push(['auto_sync_enabled', autoSyncEnabled === true || autoSyncEnabled === '1' ? '1' : '0']);
     const stmt = env.DB.prepare(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
     );
     for (const [k, v] of items) await stmt.bind(k, v, ts).run();
     return json({ ok: true, mapEnabled: mapEnabled !== undefined ? !!mapEnabled : undefined, mapProvider,
-      replayEnabled: replayEnabled !== undefined ? !!replayEnabled : undefined });
+      replayEnabled: replayEnabled !== undefined ? !!replayEnabled : undefined,
+      autoSyncEnabled: autoSyncEnabled !== undefined ? (autoSyncEnabled === true || autoSyncEnabled === '1') : undefined });
   }
 
   // 行程之最：全部由已入库的 trip/detail 即时计算（SQL 只取所需字段，避免整包解析）
@@ -437,6 +447,8 @@ export default {
   // Cron：自动批量补拉缺失历史（每次推进有限步）
   async scheduled(event, env, ctx) {
     const work = async () => {
+      // 双重保护：即使部署了 Cron 触发器，也要用户在设置中显式开启后才会访问小米接口
+      if (!(await isAutoSyncEnabled(env))) return;
       for (let i = 0; i < 4; i++) {
         try { await syncStep(env, i > 0); } catch (e) { break; }
       }

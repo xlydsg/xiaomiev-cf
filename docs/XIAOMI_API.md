@@ -154,9 +154,9 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 8. `trip_days` 按活跃日 + 近 7 天逐日补拉行程列表，收集 `pendingTrips`
 9. `details` 逐条补拉缺失的行程详情与轨迹 → 回到 `cars` 做增量检查
 
-Cron `0 * * * *` 每小时自动推进；手动 `/api/sync` 每次推进若干步。
+自动同步默认关闭：`settings.auto_sync_enabled` 默认为不存在（视为关闭）；本地启动器只在设置中显式开启后才按 `SYNC_INTERVAL_MINUTES`（默认 60 分钟）触发，关闭时只读本地 SQLite 设置、不访问小米。Cloudflare 默认配置（`wrangler.toml`）不包含 `[triggers] crons`，且即使额外触发 `scheduled`，也会先检查该设置，未开启就直接返回；手动 `POST /api/sync` 始终可用、每次推进若干步。
 
-**充电扩展同步（不属于主 Cron 游标）**：`POST /api/charge-extras/sync`（本地模式与主同步共用 `runExclusiveSync` 串行队列）→ `syncChargeExtras()`；`GET /api/charge-extras` 返回合并视图；本地启动器把结果写入 `sync_state['charge_extras_status']`。调用次数受控：历史月份/年份已有记录则跳过，当月/当年统计、电价配置和家充桩列表每次重拉，家充桩历史近 365 天，公共订单分页上限 20×50。前端在充电页手动点按钮触发，不自动轮询。
+**充电扩展同步（不属于主同步游标）**：`POST /api/charge-extras/sync`（本地模式与主同步共用 `runExclusiveSync` 串行队列）→ `syncChargeExtras()`；`GET /api/charge-extras` 返回合并视图；本地启动器把结果写入 `sync_state['charge_extras_status']`。调用次数受控：历史月份/年份已有记录则跳过，当月/当年统计、电价配置和家充桩列表每次重拉，家充桩历史近 365 天，公共订单分页上限 20×50。前端在充电页手动点按钮触发，不自动轮询，也不受「自动同步」设置影响。
 
 **累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
 

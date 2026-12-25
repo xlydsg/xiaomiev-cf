@@ -348,28 +348,41 @@ export async function startLocalServer(options = {}) {
   });
 
   const actualPort = server.address().port;
-  const initialDelayMs = options.initialDelayMs ?? Number(process.env.SYNC_INITIAL_DELAY_SECONDS ?? 15) * 1000;
-  const intervalMs = options.intervalMs ?? Number(process.env.SYNC_INTERVAL_MINUTES ?? 60) * 60 * 1000;
-  let initialTimer = null;
-  let intervalTimer = null;
+  const rawIntervalMs = options.intervalMs ?? Number(process.env.SYNC_INTERVAL_MINUTES ?? 60) * 60 * 1000;
+  const intervalMs = Number.isFinite(rawIntervalMs) && rawIntervalMs > 0 ? rawIntervalMs : 60 * 60 * 1000;
+  const rawCheckMs = options.autoSyncCheckMs ?? Number(process.env.AUTO_SYNC_CHECK_SECONDS ?? 30) * 1000;
+  const autoSyncCheckMs = Number.isFinite(rawCheckMs) && rawCheckMs > 0 ? rawCheckMs : 30 * 1000;
+  let autoSyncTicker = null;
+  let autoSyncLastAttempt = 0;
   let closed = false;
+
+  // 可选自动同步：数据库 settings.auto_sync_enabled 默认为不存在（=关闭）。
+  // 关闭时这里只读本地 SQLite 设置，不会访问任何小米接口；手动 /api/sync 完全不受影响。
+  async function runAutoSyncCheck() {
+    if (closed || options.autoSync === false) return false;
+    let enabled = false;
+    try {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='auto_sync_enabled'").first();
+      enabled = row?.value === '1';
+    } catch { enabled = false; }
+    if (!enabled) { autoSyncLastAttempt = 0; return false; }
+    const now = Date.now();
+    if (autoSyncLastAttempt && now - autoSyncLastAttempt < intervalMs) return false;
+    autoSyncLastAttempt = now;
+    await runScheduledOnce('auto');
+    return true;
+  }
 
   const startTimers = () => {
     if (options.autoSync === false || closed) return;
-    if (Number.isFinite(initialDelayMs) && initialDelayMs >= 0) {
-      initialTimer = setTimeout(() => { runScheduledOnce('startup').catch(() => {}); }, initialDelayMs);
-    }
-    if (Number.isFinite(intervalMs) && intervalMs > 0) {
-      intervalTimer = setInterval(() => { runScheduledOnce('hourly').catch(() => {}); }, intervalMs);
-    }
+    autoSyncTicker = setInterval(() => { runAutoSyncCheck().catch(() => {}); }, autoSyncCheckMs);
   };
   startTimers();
 
   const close = async () => {
     if (closed) return;
     closed = true;
-    if (initialTimer) clearTimeout(initialTimer);
-    if (intervalTimer) clearInterval(intervalTimer);
+    if (autoSyncTicker) clearInterval(autoSyncTicker);
     await new Promise(resolve => {
       server.close(() => resolve());
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
@@ -391,6 +404,7 @@ export async function startLocalServer(options = {}) {
     sqlite,
     close,
     runScheduledOnce,
+    runAutoSyncCheck,
     getStats() { return { activeSyncs, maxConcurrentSyncs, scheduledRuns }; },
   };
 }
@@ -428,7 +442,7 @@ async function main() {
     } else {
       console.log('  管理密码：     取自环境变量或 .env.local（若曾在网页改密，则以网页设置的密码为准）');
     }
-    console.log('  定时同步：     启动后自动跑首批，此后默认每小时一次（页面「立即同步」与定时同步互斥排队）');
+    console.log('  自动同步：     默认关闭，仅在手动点击「立即同步」时请求小米；可在网页「设置」自行开启定时自动同步');
     console.log(line);
     console.log('  提示：其他设备通过 EasyTier 访问不通时，检查 Windows 防火墙是否放行该端口的入站 TCP。');
     console.log('  停止服务：     Ctrl+C\n');
