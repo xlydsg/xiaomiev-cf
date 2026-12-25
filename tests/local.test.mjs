@@ -410,3 +410,72 @@ test('emptyDays 防误标：仅明确空数组记入跳过；业务异常码与 
   await syncStep(s.env, true);
   assert.equal(expiredCalls, before, '已确认无明细的超窗日期后续应直接跳过、不再请求上游');
 });
+
+test('换绑不同小米账号重置同步游标但保留历史数据；同一账号重绑保留游标', async (t) => {
+  const s = await startLocalServer({
+    port: 0, host: '127.0.0.1', dbPath: path.join(tmpDir, 'rebind-test.db'),
+    envFilePath: null, credentials: { ADMIN_PASSWORD, AUTH_SECRET }, autoSync: false, log: false,
+  });
+  t.after(async () => {
+    globalThis.fetch = realFetch;
+    await s.close();
+  });
+
+  await saveAuth(s.env.DB, AUTH_SECRET, { userId: 'user-old-1', serviceToken: 'old-st', cUserId: 'oldc123' });
+  await setState(s.env.DB, 'sync_cursor', { phase: 'details', vid: 'old-car-vid', pendingTrips: ['old-trip'] });
+  await saveRaw(s.env.DB, 'trip/detail', { tripId: 'keep-old-history', tripStartTime: '2026-11-07 10:00:00' }, 'old-car-vid');
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith('https://fake-lp.local/')) {
+      return new Response('&&&START&&&' + JSON.stringify({
+        location: 'https://fake-sts.local/cb',
+        passToken: 'fake-pt-new', userId: 'user-new-2', ssecurity: 'ss-new',
+      }), { status: 200 });
+    }
+    if (url === 'https://fake-sts.local/cb') {
+      return new Response('ok', {
+        status: 200,
+        headers: { 'Set-Cookie': 'iccc_app_api_serviceToken=st-new-123456; Path=/, cUserId=cuserNewLongId12345678901; Path=/' },
+      });
+    }
+    if (url.endsWith('/loginDevice')) {
+      return new Response(JSON.stringify({ code: 200, message: '操作成功' }), { status: 200 });
+    }
+    return realFetch(input, init);
+  };
+
+  const base = `http://127.0.0.1:${s.port}`;
+  const login = await fetch(base + '/api/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }),
+  });
+  const cookie = cookieHeader(login.headers.get('set-cookie'));
+
+  // 1) 换成不同 userId：游标删除、凭据替换、历史 raw_records 保留
+  await setState(s.env.DB, 'qr_session', { lp: 'https://fake-lp.local/poll', deviceId: 'dev-new', timeout: 300, exp: Date.now() + 60000 });
+  const r1 = await fetch(base + '/api/auth/qr-poll', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(r1.status, 200);
+  const d1 = await r1.json();
+  assert.equal(d1.scanned, true);
+  assert.equal(d1.accountChanged, true);
+
+  const st1 = await (await fetch(base + '/api/auth/status', { headers: { Cookie: cookie } })).json();
+  assert.equal(st1.userId, 'user-new-2');
+  assert.equal(st1.cursor, null, '换绑新账号后旧游标应已清除（下次同步走 emptyCursor 从 cars 开始）');
+  const stillThere = await s.env.DB.prepare("SELECT COUNT(*) AS n FROM raw_records WHERE biz_key = 'keep-old-history'").first();
+  assert.equal(stillThere.n, 1, '换绑只重置游标，不得删除已入库历史数据');
+
+  // 2) 同一账号再次扫码重绑：保留当前游标，不误清进度
+  await setState(s.env.DB, 'sync_cursor', { phase: 'month_stats', vid: 'new-car-vid', monthIdx: 3 });
+  await setState(s.env.DB, 'qr_session', { lp: 'https://fake-lp.local/poll', deviceId: 'dev-new2', timeout: 300, exp: Date.now() + 60000 });
+  const r2 = await fetch(base + '/api/auth/qr-poll', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(r2.status, 200);
+  const d2 = await r2.json();
+  assert.equal(d2.scanned, true);
+  assert.equal(d2.accountChanged, false);
+  const st2 = await (await fetch(base + '/api/auth/status', { headers: { Cookie: cookie } })).json();
+  assert.equal(st2.cursor.phase, 'month_stats');
+  assert.equal(st2.cursor.monthIdx, 3);
+});

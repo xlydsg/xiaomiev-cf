@@ -229,11 +229,17 @@ async function handleApi(request, env, url) {
     if (!s || s.exp < Date.now()) return err('二维码已过期，请刷新', 410);
     const res = await qrPoll(s.lp, s.deviceId);
     if (!res.scanned) return json({ scanned: false });
+    const prevAuth = await loadAuth(env.DB, env.AUTH_SECRET).catch(() => null);
+    const accountChanged = !prevAuth?.userId || String(prevAuth.userId) !== String(res.auth.userId || '');
     await saveAuth(env.DB, env.AUTH_SECRET, res.auth);
     // 扫码成功后立即注册车云设备会话，提前暴露设备/风控问题，而不是留到同步时莫名 401
     await loginDevice(res.auth);
     await setState(env.DB, 'qr_session', null);
-    return json({ scanned: true, userId: res.auth.userId });
+    if (accountChanged) {
+      // 换绑不同小米账号：清掉旧账号的同步游标（保留历史 raw_records 不删），下次同步从新账号车辆列表重新开始
+      await env.DB.prepare("DELETE FROM sync_state WHERE key = 'sync_cursor'").run();
+    }
+    return json({ scanned: true, userId: res.auth.userId, accountChanged });
   }
   if (path === '/api/auth/status') {
     const a = await loadAuth(env.DB, env.AUTH_SECRET);
