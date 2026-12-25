@@ -164,6 +164,17 @@ export async function loginDevice(auth) {
   }, auth);
 }
 
+// 部分 ICCC 接口（停车位、充电桩等）的 JSON body 需要携带与 headers 一致的设备画像
+export function icccDeviceBody() {
+  return {
+    deviceAppVersion: ICCC_DEVICE.appVersion,
+    deviceModel: ICCC_DEVICE.model,
+    deviceOsType: ICCC_DEVICE.osType,
+    deviceOsVersion: ICCC_DEVICE.osVersion,
+    deviceVendor: ICCC_DEVICE.vendor,
+  };
+}
+
 export const api = {
   getCarList: (a) => apiCall('/clientbusiness/IcccUserAuthService/getUserCarListV3', { viewList: CAR_VIEW_LIST }, a),
   getTripMonths: (a, vid) => apiCall('/trip/queryTripMonths', { vid }, a),
@@ -181,6 +192,20 @@ export const api = {
   getParkingSpot: (a, vid) => apiCall('/datasync/widget/parking-spot/query', { vid }, a),
   getRefreshResults: (a, vid) => apiCall('/clientbusiness/IcccCarControlService/refreshResults', {
     vid, iids: REFRESH_IIDS,
+  }, a),
+  // ---- 充电统计 / 费用 / 家充桩（只读） ----
+  getChargeMonthStats: (a, vid, month) => apiCall('/data-stats/charging/queryMonthStats', { vid, month }, a),
+  getChargeYearStats: (a, vid, year) => apiCall('/data-stats/charging/queryYearStats', { vid, year }, a),
+  getChargePrice: (a, vid) => apiCall('/data-stats/charging/chargePrice', { vid }, a),
+  getHomePileList: (a) => apiCall('/charging/pri/info/pile-list', icccDeviceBody(), a),
+  getHomePileInfo: (a, equipmentId) => apiCall('/charging/pri/info/pile-info', { ...icccDeviceBody(), equipmentId }, a),
+  getHomePileStats: (a, equipmentId, at = Date.now()) => apiCall('/charging/pri/info/charging-statistics', { ...icccDeviceBody(), equipmentId, time: at }, a),
+  getHomePileHistory: (a, equipmentId, startTime, endTime) => apiCall('/charging/pri/info/charging-history', {
+    ...icccDeviceBody(), equipmentId, startTime, endTime,
+  }, a),
+  getHomePileCars: (a, equipmentId) => apiCall('/charging/pri/info/car-list', { ...icccDeviceBody(), equipmentId }, a),
+  getPublicChargeOrders: (a, pageNum, pageSize) => apiCall('/charging/v2/pub/app/orderList', {
+    ...icccDeviceBody(), pageNum, pageSize,
   }, a),
 };
 

@@ -62,6 +62,7 @@ AUTH_SECRET=64位随机十六进制字符串
 5. 登出接口只接受 POST；登录、改密与导出响应增加 `Cache-Control: no-store`。
 6. **补齐月中空窗与车云设备注册**：`queryTripMonths` 不含未出月报的当月时，除“月报活跃日 + 近 7 天”外还会覆盖“本月 1 号到今天”的所有自然日；并补齐了原版缺失的 ICCC `loginDevice` 设备会话注册、完整 `ph`/`ssecurity` Cookie 与安卓设备请求头（修复扫码后同步报 `HTTP 401 / code=1003 在其他设备上登录`）。
 7. **修复 `occurred_on` 日期索引列**：原版 `formatDate` 对 `YYYYMMDD` / `YYYYMM` 切片偏移（误输出 `2026-26-11` / `2026-26`），已修正并加月/日范围校验；`trip/track` 改从首轨迹点 `locationTrack[0].times` 提取日期，不再写 `NULL`（只影响索引列，不影响 `raw_json` 与 `biz_key`）。
+8. **充电统计/费用/家充桩（手动低频只读扩展）**：充电页新增「拉取充电统计 / 费用 / 家充桩」按钮，调用 `POST /api/charge-extras/sync` 拉取小米充电月/年统计（含官方估算费用、AC/DC 拆分）、充电电价配置、公共充电订单、小米家充桩详情/电量/近一年充电会话并存入 `raw_records`；`GET /api/charge-extras` 汇总展示。**不加入每小时自动同步**，需手动点击；单接口失败只记录在 `charge_extras_status.errors`，不会阻断其它项目或改动主同步游标。相关原始数据也会随全量 JSON 导出。
 
 ## 运行测试
 

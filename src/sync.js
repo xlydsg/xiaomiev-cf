@@ -17,7 +17,7 @@ const emptyCursor = () => ({
 // 行程明细（trip/list、trip/detail、trip/track）小米服务端仅保留近 365 天，更早日期返回空
 const TRIP_DETAIL_RETENTION_DAYS = 365;
 
-async function validAuth(env, skipRefresh = false) {
+export async function validAuth(env, skipRefresh = false) {
   let auth = await loadAuth(env.DB, env.AUTH_SECRET);
   if (!auth) throw new Error('未绑定小米账号，请先在设置页扫码登录');
   if (skipRefresh) return auth;
@@ -42,7 +42,7 @@ function expandTripMonths(list) {
   return [...new Set(out)].sort();
 }
 
-function expandChargeMonths(d) {
+export function expandChargeMonths(d) {
   if (!d?.beginYear || !d?.endYear) return [];
   const begin = Number(d.beginYear) * 12 + Number(d.beginMonth || 1);
   const end = Number(d.endYear) * 12 + Number(d.endMonth || 12);
@@ -64,7 +64,7 @@ function recentDays(count = 7) {
 }
 
 // 北京时间的 YYYYMMDD（offsetDays 可为负），与服务端窗口按自然日对齐
-function cstDay(offsetDays = 0) {
+export function cstDay(offsetDays = 0) {
   const d = new Date(Date.now() + offsetDays * 86400000 + 8 * 3600000);
   return `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}`;
 }

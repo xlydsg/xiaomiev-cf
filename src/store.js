@@ -74,6 +74,38 @@ export function metaFor(source, obj, vid) {
       bizKey = String(o.chargeId || `${o.startTime}_${o.energy}`);
       occurredOn = formatDate(o.startTime);
       break;
+    case 'charge/month-stats':
+      bizKey = String(o.month || '');
+      occurredOn = formatDate(o.month);
+      break;
+    case 'charge/year-stats':
+      bizKey = String(o.year || '');
+      occurredOn = /^\d{4}$/.test(String(o.year || '')) ? `${o.year}-01` : null;
+      break;
+    case 'charge/price':
+      bizKey = 'config';
+      break;
+    case 'charge/public-order':
+      bizKey = String(o.orderId || '');
+      occurredOn = formatDate(o.createTime);
+      break;
+    case 'charging/pile':
+      bizKey = String(o.equipmentId || '');
+      break;
+    case 'charging/pile-info':
+      bizKey = String(o.equipmentId || '');
+      break;
+    case 'charging/pile-stats':
+      bizKey = `${o.equipmentId || ''}:${o.snapshotDate || ''}`;
+      occurredOn = formatDate(o.snapshotDate);
+      break;
+    case 'charging/pile-history':
+      bizKey = `${o.equipmentId || ''}:${o.tradeId || o.chargingStartTime || ''}`;
+      occurredOn = formatDate(o.chargingStartTime);
+      break;
+    case 'charging/pile-cars':
+      bizKey = `${o.equipmentId || ''}:${o.vid || o.vin || o.name || ''}`;
+      break;
     case 'parking-spot':
       bizKey = 'parking';
       break;

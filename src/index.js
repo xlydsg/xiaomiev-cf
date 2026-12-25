@@ -3,6 +3,7 @@ import { qrInit, qrPoll, loginDevice } from './xiaomi.js';
 import { loadAuth, saveAuth, getState, setState } from './store.js';
 import { syncStep } from './sync.js';
 import { signSession, verifySession, sha256Hex } from './crypto.js';
+import { syncChargeExtras, loadChargeExtrasView } from './chargeExtras.js';
 
 const SESSION_COOKIE = 'evv_session';
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
@@ -63,6 +64,15 @@ async function handleApi(request, env, url) {
 
   // 查看当前管理账号
   if (path === '/api/account') return json({ username: await getAdminUser(env) });
+
+  // 充电扩展数据（统计/费用/家充桩/公共订单）：独立于主同步游标，只读、手动低频触发
+  if (path === '/api/charge-extras' && request.method === 'GET') {
+    return json(await loadChargeExtrasView(env.DB));
+  }
+  if (path === '/api/charge-extras/sync' && request.method === 'POST') {
+    const run = () => syncChargeExtras(env);
+    return json(await (typeof env.runExclusiveSync === 'function' ? env.runExclusiveSync(run) : run()));
+  }
 
   // 地图与展示配置：Key 仅来自 Worker Secret，绝不入库；未配置时前端降级免 Key 瓦片
   if (path === '/api/config') {
@@ -194,6 +204,14 @@ async function handleApi(request, env, url) {
           tripStartLocation: d.tripStartLocation, tripEndLocation: d.tripEndLocation,
           tripEnergyConsumption: d.tripEnergyConsumption, noaMileage: d.noaMileage,
           drivingPerformance: d.drivingPerformance, energyPerformance: d.energyPerformance,
+          // 原版已入库但此前页面未使用的行程详情字段
+          totalPowerConsumption: d.totalPowerConsumption, idlePowerConsumption: d.idlePowerConsumption,
+          noaDuration: d.noaDuration, noaMileagePercent: d.noaMileagePercent, noaDurationPercent: d.noaDurationPercent,
+          lccAccMileage: d.lccAccMileage, lccAccDuration: d.lccAccDuration,
+          lccAccMileagePercent: d.lccAccMileagePercent, lccAccDurationPercent: d.lccAccDurationPercent,
+          elecMileagePercent: d.elecMileagePercent, hybridMileagePercent: d.hybridMileagePercent,
+          drivingEnergyPercentV2: d.drivingEnergyPercentV2, tempCtrlEnergyPercentV2: d.tempCtrlEnergyPercentV2,
+          deviceEnergyPercentV2: d.deviceEnergyPercentV2, otherEnergyPercentV2: d.otherEnergyPercentV2,
         };
       }),
       tracks: tracks.map(x => ({ tripId: x.key, points: slim(x.data?.locationTrack) })),

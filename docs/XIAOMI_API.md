@@ -40,6 +40,24 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 | 实时车况 | `/clientbusiness/IcccCarControlService/refreshResults` | `{"vid":"...","iids":["7.2.1",...]}` | `data.iids=[{iid,value,timestamp}]` |
 | 哨兵事件 | `/mobile/sentry/eventTotal`、`/eventList`、`/download` | — | 需额外设备权限，未纳入本项目 |
 
+### 2.1 充电统计、费用与家充桩（只读扩展，手动低频拉取）
+
+以下接口均为 POST + JSON，走同一 `mobile.iccc.xiaomiev.com` 会话；`pile-*` 等接口的 body 需带 `deviceAppVersion/deviceModel/deviceOsType/deviceOsVersion/deviceVendor`（当前与 `ICCC_DEVICE` 一致）。本项目的 `loginDevice` 已在开头调用。**这些接口不由每小时主同步触发**，只由充电页按钮/`POST /api/charge-extras/sync` 触发；主游标 `sync_cursor` 不动，进度/结果保存在 `sync_state['charge_extras_status']`。
+
+| 能力 | 路径（相对 `/mobile`） | 请求体 | 响应要点 |
+|---|---|---|---|
+| 充电月度统计 | `/data-stats/charging/queryMonthStats` | `{"vid","month":"YYYYMM"}` | `data.totalChargeEnergy`（kWh）、`totalPrice`（元，官方估算）、`totalAcEnergy`、`totalDcEnergy`、`dayDetails:[{day,acEnergy,dcEnergy}]` |
+| 充电年度统计 | `/data-stats/charging/queryYearStats` | `{"vid","year":"YYYY"}` | `data.totalChargeEnergy`、`totalPrice`、`totalAcEnergy`、`totalDcEnergy`、`monthDetails:[{month,acEnergy,dcEnergy}]` |
+| 充电电价配置 | `/data-stats/charging/chargePrice` | `{"vid"}` | `defaultAcPrice/defaultDcPrice/useCustomAcPrice/useCustomDcPrice/customAcPrice/customDcPrice` |
+| 小米家充桩列表 | `/charging/pri/info/pile-list` | `{...deviceBody}` | `data.piles:[{equipmentId,name,onlineStatus,bindStatus,upgrade}]` |
+| 家充桩详情 | `/charging/pri/info/pile-info` | `{...deviceBody,equipmentId}` | `equipmentModel/firmwareVersion/equipmentStatus/signalLevel/chargingPower/clockCharge.status` |
+| 家充桩电量统计 | `/charging/pri/info/charging-statistics` | `{...deviceBody,equipmentId,time(ms)}` | `monthChargingQuantity`、`yearChargingQuantity`（kWh） |
+| 家充桩充电历史 | `/charging/pri/info/charging-history` | `{...deviceBody,equipmentId,startTime(ms),endTime(ms)}` | `data.list:[{tradeId,chargingStartTime,chargingEndTime,chargingQuantity,time(分钟),errorCode}]`；`chargingEndTime-startTime` 为插枪窗口，`time` 为实际充电分钟 |
+| 家充桩绑定车辆 | `/charging/pri/info/car-list` | `{...deviceBody,equipmentId}` | `data.carList:[{vid,vin,name,carPlate,status}]` |
+| 公共充电订单 | `/charging/v2/pub/app/orderList` | `{...deviceBody,pageNum,pageSize}` | `data.list:[{orderId,stationName,createTime,energy,fee,orderStatus,points.pointsCount,card.cardDeductAmount}]`；`orderStatus=50` 正常完成，`60` 取消/零电量（参考实现约定，待更多样本核对） |
+
+同步细节：取出已存的 `queryChargeMonths` 范围；历史月份/年份已有记录则跳过，当月/当年重拉；家充桩充电历史取近 365 天；公共订单每页 50 条、最多 20 页，遇到不足一页或没有新订单即停。单个接口返回非 `0/200` 业务码或异常时记录到 `charge_extras_status.errors` 并继续其它项目；认证失效才终止本轮。
+
 `refreshResults` 的 `iid` 字段字典（本项目 `REFRESH_IIDS`，实测 24 项均有返回，并与公开逆向项目交叉核对）：
 
 | iid | 含义 | 值域 / 单位 | 前端用途 |
@@ -110,6 +128,15 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 | `charge/record` | 单次充电记录 | `chargeId` 或 `startTime_energy` | `YYYY-MM-DD` |
 | `parking-spot` | 停车位，一份 | `parking` | — |
 | `refreshResults` | 实时车况快照，一份 | `latest` | — |
+| `charge/month-stats` | 充电月度统计（电量/费用/AC-DC 拆分/日明细） | `month`（`YYYYMM`） | `YYYY-MM` |
+| `charge/year-stats` | 充电年度统计 | `year`（`YYYY`） | `YYYY-01` |
+| `charge/price` | 充电电价配置，一份 | `config` | — |
+| `charge/public-order` | 公共充电订单，每单一行 | `orderId` | `createTime` |
+| `charging/pile` | 小米家充桩列表项 | `equipmentId` | — |
+| `charging/pile-info` | 家充桩详情（附加 equipmentId 包装存 raw_json） | `equipmentId` | — |
+| `charging/pile-stats` | 家充桩月/年电量快照（按天一行） | `equipmentId:YYYYMMDD` | `YYYY-MM-DD` |
+| `charging/pile-history` | 家充桩充电会话（每会话一行） | `equipmentId:tradeId` | `chargingStartTime` 日期 |
+| `charging/pile-cars` | 家充桩绑定车辆 | `equipmentId:vid/vin/name` | — |
 
 唯一约束 `(source, biz_key)`，UPSERT 幂等去重。业务视图 `/api/views` 全部由原始 JSON 即时重算，不落衍生表；`/api/export` 可按原格式全量导出备份。
 
@@ -129,11 +156,15 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 
 Cron `0 * * * *` 每小时自动推进；手动 `/api/sync` 每次推进若干步。
 
+**充电扩展同步（不属于主 Cron 游标）**：`POST /api/charge-extras/sync`（本地模式与主同步共用 `runExclusiveSync` 串行队列）→ `syncChargeExtras()`；`GET /api/charge-extras` 返回合并视图；本地启动器把结果写入 `sync_state['charge_extras_status']`。调用次数受控：历史月份/年份已有记录则跳过，当月/当年统计、电价配置和家充桩列表每次重拉，家充桩历史近 365 天，公共订单分页上限 20×50。前端在充电页手动点按钮触发，不自动轮询。
+
 **累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
 
 **行程之最（前端 `/api/extremes`）**：基于全部 `trip/detail` 用 SQL `json_extract` 仅取起止时间、里程、时长、均速、最高速与起终点，计算单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达（时刻 HH:mm，非日期）、最高速度、最快 / 最慢均速，并返回对应 `tripId` 供点击跳转行程。最高速度仅统计里程 ≥ 10 km 的行程，过滤短途 GPS 瞬时跳变（无符合条件行程时回退全量）。
 
 **地图渲染（前端 `/api/geo`）**：从 `trip/detail` 提取起终点经纬度与驾驶评分/能耗，从 `trip/track` 的 `locationTrack[]` 提取 GPS 轨迹点（足迹总览按 step=4 抽稀，行程详情按 `tripId` 取全量点）。注意：`trip/detail` 的起终点经纬度与轨迹首尾点存在数百米偏差，地图起终点标记实际取轨迹首尾点；两者都可点击显示地点名称。小米个别行程经纬度返回字符串 `'null'`，需在接口层过滤为 `null`。地图引擎默认 Leaflet + 高德公开瓦片（免 Key）；可选高德官方 JS API 2.0（Key 与安全密钥来自 Worker Secret `AMAP_KEY` / `AMAP_SECURITY_CODE`），设置页 `map_enabled` / `map_provider` 可开关与切换，关闭则不渲染地图。
+
+**已入库但原版未展示的字段**：`queryMonthStats` 的 `noaStats`（`adMileage/adDuration/hnoaMileage/cnoaMileage/basicPilotMileage` 及占比、`apaCnt/avpCnt`）、`energyStats` 的驱动/温控/设备/其他能耗占比与燃油字段、`dayStats.maxTripDuration`；`trip/detail` 的 `totalPowerConsumption`、`idlePowerConsumption`、`lccAccMileage/Duration/Percent`、`noaDuration/Percent`、`noaMileagePercent`、`elecMileagePercent/hybridMileagePercent`；`getUserCarListV3` 的 `otaVersion/version/coldTirePressure/hasRemoteControlPermission/hasCarPositionPermission`。能效页/行程详情/车况页已展示这些字段；`/api/geo` 的详情投影已补上相应行程字段。
 
 ## 7. 维护约定
 

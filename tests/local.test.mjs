@@ -8,6 +8,7 @@ import { startLocalServer, resolveLocalConfig, listLanAddresses } from '../serve
 import worker from '../src/index.js';
 import { saveAuth, saveRaw, setState, formatDate, metaFor } from '../src/store.js';
 import { syncStep } from '../src/sync.js';
+import { syncChargeExtras, loadChargeExtrasView } from '../src/chargeExtras.js';
 
 const ADMIN_PASSWORD = 'TestPass_123456!';
 const AUTH_SECRET = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -478,4 +479,150 @@ test('换绑不同小米账号重置同步游标但保留历史数据；同一�
   const st2 = await (await fetch(base + '/api/auth/status', { headers: { Cookie: cookie } })).json();
   assert.equal(st2.cursor.phase, 'month_stats');
   assert.equal(st2.cursor.monthIdx, 3);
+});
+
+test('充电扩展：统计/费用/家充桩/公共订单只读落库、视图合并、历史跳过与失败隔离', async (t) => {
+  const s = await startLocalServer({
+    port: 0, host: '127.0.0.1', dbPath: path.join(tmpDir, 'charge-extras-test.db'),
+    envFilePath: null, credentials: { ADMIN_PASSWORD, AUTH_SECRET }, autoSync: false, log: false,
+  });
+  const realFetch = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = realFetch; await s.close(); });
+
+  const today = cstDay(0);
+  const cy = Number(today.slice(0, 4)), cm = Number(today.slice(4, 6));
+  const py = cm === 1 ? cy - 1 : cy, pm = cm === 1 ? 12 : cm - 1;
+  const curMonth = today.slice(0, 6), curYear = today.slice(0, 4);
+  const prevMonth = `${py}${pad2(pm)}`;
+
+  await saveAuth(s.env.DB, AUTH_SECRET, {
+    passToken: 'fake-pass', userId: 'charge-user', ssecurity: 'ss',
+    serviceToken: 'fake-service', cUserId: 'fake-cuser', xiaomiUserId: 'fake-cuser',
+    ph: 'ph', slh: '', deviceId: 'dev', mobileId: 'mob',
+  });
+  await setState(s.env.DB, 'sync_cursor', { phase: 'trip_days', vid: 'vid-ce-test', dayIdx: 2 });
+  await saveRaw(s.env.DB, 'queryChargeMonths', { beginYear: String(py), beginMonth: pad2(pm), endYear: String(cy), endMonth: pad2(cm) }, 'vid-ce-test');
+
+  const orders = Array.from({ length: 52 }, (_, i) => ({
+    orderId: `ord-${i + 1}`, stationName: `测试充电站${i + 1}`, createTime: 1798041603000 - i * 3600000,
+    energy: '10.5', fee: '12.34', orderStatus: i === 0 ? 60 : 50,
+    points: { pointsCount: i % 3 }, card: { cardDeductAmount: i % 2 ? '2.00' : '0' },
+  }));
+  const calls = [];
+  let failMonthStats = false;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.startsWith('https://account.xiaomi.com/')) return new Response('&&&START&&&{"code":999}', { status: 200 });
+    if (!url.startsWith('https://mobile.iccc.xiaomiev.com/')) return realFetch(input, init);
+    const pathname = new URL(url).pathname;
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ path: pathname, body });
+    let payload;
+    if (pathname.endsWith('/loginDevice')) payload = { code: 200, message: '操作成功' };
+    else if (pathname.endsWith('/data-stats/charging/queryMonthStats')) {
+      if (failMonthStats) payload = { code: 1004, message: '人车绑定关系认证失败', data: null };
+      else payload = { code: 200, data: { totalChargeEnergy: '100.5', totalPrice: '50.25', totalAcEnergy: '80.0', totalDcEnergy: '20.5', dayDetails: [{ day: 1, acEnergy: '30', dcEnergy: '0' }, { day: 2, acEnergy: '0', dcEnergy: '12.5' }, { day: 3, acEnergy: '0', dcEnergy: '0' }] } };
+    } else if (pathname.endsWith('/data-stats/charging/queryYearStats')) payload = { code: 200, data: { totalChargeEnergy: '1200.5', totalPrice: '600.25', totalAcEnergy: '900', totalDcEnergy: '300.5', monthDetails: [{ month: Number(curMonth), acEnergy: '80', dcEnergy: '20' }] } };
+    else if (pathname.endsWith('/data-stats/charging/chargePrice')) payload = { code: 200, data: { defaultAcPrice: '0.5', defaultDcPrice: '1.2', useCustomAcPrice: true, useCustomDcPrice: false, customAcPrice: '0.38', customDcPrice: '0' } };
+    else if (pathname.endsWith('/charging/pri/info/pile-list')) payload = { code: 200, data: { piles: [{ equipmentId: 'PILE-1', name: '家充桩', onlineStatus: 1, bindStatus: 1, upgrade: 0 }] } };
+    else if (pathname.endsWith('/charging/pri/info/pile-info')) payload = { code: 200, data: { equipmentModel: 'Mi Charger', firmwareVersion: '1.2.3', equipmentStatus: 1, signalLevel: 4, chargingPower: 7, clockCharge: { status: 1 } } };
+    else if (pathname.endsWith('/charging/pri/info/charging-statistics')) payload = { code: 200, data: { monthChargingQuantity: '12.5', yearChargingQuantity: '345.6' } };
+    else if (pathname.endsWith('/charging/pri/info/charging-history')) payload = { code: 200, data: { list: [
+      { tradeId: 'trade-1', chargingStartTime: 1798041603000, chargingEndTime: 1798043403000, chargingQuantity: '12.5', time: 30, errorCode: '' },
+      { tradeId: 'trade-2', chargingStartTime: 1798128003000, chargingEndTime: 1798131603000, chargingQuantity: '20.0', time: 60, errorCode: '' },
+    ] } };
+    else if (pathname.endsWith('/charging/pri/info/car-list')) payload = { code: 200, data: { carList: [{ vid: 'vid-ce-test', name: '测试车', status: 1 }] } };
+    else if (pathname.endsWith('/charging/v2/pub/app/orderList')) {
+      const p = Number(body.pageNum || 1), size = Number(body.pageSize || 20);
+      payload = { code: 200, data: { list: orders.slice((p - 1) * size, p * size) } };
+    } else throw new Error('未 mock 的充电接口：' + pathname);
+    return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  // 第一次拉取：全部成功
+  const first = await syncChargeExtras(s.env);
+  assert.equal(first.ok, true, JSON.stringify(first.status));
+  assert.deepEqual(first.status.errors, []);
+  assert.equal(first.status.counts.monthStats, 2);
+  assert.equal(first.status.counts.yearStats, 1);
+  assert.equal(first.status.counts.price, 1);
+  assert.equal(first.status.counts.piles, 1);
+  assert.equal(first.status.counts.pileInfos, 1);
+  assert.equal(first.status.counts.pileStats, 1);
+  assert.equal(first.status.counts.pileHistory, 2);
+  assert.equal(first.status.counts.pileCars, 1);
+  assert.equal(first.status.counts.publicOrders, 52);
+
+  const callCount = (suffix) => calls.filter(c => c.path.endsWith(suffix)).length;
+  assert.equal(callCount('/data-stats/charging/queryMonthStats'), 2);
+  assert.equal(callCount('/data-stats/charging/queryYearStats'), 1);
+  assert.equal(callCount('/charging/pri/info/pile-info'), 1);
+  assert.equal(callCount('/charging/v2/pub/app/orderList'), 2, '52 条订单应翻两页拉完');
+  const pileListCall = calls.find(c => c.path.endsWith('/charging/pri/info/pile-list'));
+  assert.equal(pileListCall.body.deviceModel, '25128PNA1C', 'pile-list 请求体需带设备画像');
+  const pileInfoCall = calls.find(c => c.path.endsWith('/charging/pri/info/pile-info'));
+  assert.equal(pileInfoCall.body.equipmentId, 'PILE-1');
+  const pileStatsCall = calls.find(c => c.path.endsWith('/charging/pri/info/charging-statistics'));
+  assert.equal(pileStatsCall.body.equipmentId, 'PILE-1');
+  assert.equal(typeof pileStatsCall.body.time, 'number');
+  const pileHistCall = calls.find(c => c.path.endsWith('/charging/pri/info/charging-history'));
+  assert.ok(pileHistCall.body.endTime - pileHistCall.body.startTime === 365 * 86400000, '家充桩历史取近一年区间');
+  const orderCall = calls.find(c => c.path.endsWith('/orderList'));
+  assert.equal(orderCall.body.pageNum, 1);
+  assert.equal(orderCall.body.pageSize, 50);
+
+  // 原始记录按新 source/主键/日期落库
+  const monthRow = await s.env.DB.prepare("SELECT biz_key, occurred_on, raw_json FROM raw_records WHERE source='charge/month-stats' AND biz_key=?").bind(curMonth).first();
+  assert.ok(monthRow);
+  assert.equal(monthRow.occurred_on, `${curYear}-${curMonth.slice(4, 6)}`);
+  assert.equal(JSON.parse(monthRow.raw_json).totalPrice, '50.25');
+  const priceRow = await s.env.DB.prepare("SELECT raw_json FROM raw_records WHERE source='charge/price' AND biz_key='config'").first();
+  assert.equal(JSON.parse(priceRow.raw_json).customAcPrice, '0.38');
+  const statsRow = await s.env.DB.prepare("SELECT biz_key, raw_json FROM raw_records WHERE source='charging/pile-stats'").first();
+  assert.ok(statsRow.biz_key.startsWith('PILE-1:'));
+  assert.equal(JSON.parse(statsRow.raw_json).monthChargingQuantity, '12.5');
+  const histCount = await s.env.DB.prepare("SELECT COUNT(*) AS n FROM raw_records WHERE source='charging/pile-history'").first();
+  assert.equal(histCount.n, 2);
+  const orderCount = await s.env.DB.prepare("SELECT COUNT(*) AS n FROM raw_records WHERE source='charge/public-order'").first();
+  assert.equal(orderCount.n, 52);
+
+  // 主同步游标不被充电扩展同步改动
+  const curRow = await s.env.DB.prepare("SELECT value FROM sync_state WHERE key='sync_cursor'").first();
+  assert.deepEqual(JSON.parse(curRow.value), { phase: 'trip_days', vid: 'vid-ce-test', dayIdx: 2 });
+
+  // 视图合并：家充桩 + 详情 + 统计 + 绑定车辆；订单/会话可读；价格配置可读
+  const view = await loadChargeExtrasView(s.env.DB);
+  assert.equal(view.months.length, 2);
+  assert.equal(view.years.length, 1);
+  assert.equal(view.price.defaultAcPrice, '0.5');
+  assert.equal(view.piles.length, 1);
+  assert.equal(view.piles[0].info.firmwareVersion, '1.2.3');
+  assert.equal(view.piles[0].stats.monthChargingQuantity, '12.5');
+  assert.equal(view.piles[0].cars.length, 1);
+  assert.equal(view.homeChargingSessions.length, 2);
+  assert.equal(view.publicOrders.length, 52);
+  assert.equal(view.publicOrders[0].orderId, 'ord-1');
+  assert.equal(view.status.ok, true);
+
+  // 第二次拉取：已存储的历史月份/年份不重复请求，本月/当年仍会刷新
+  calls.length = 0;
+  const second = await syncChargeExtras(s.env);
+  assert.equal(second.ok, true, JSON.stringify(second.status));
+  assert.equal(second.status.counts.monthStats, 1, '只应刷新当月，历史月已存在跳过');
+  assert.equal(second.status.counts.yearStats, 1, '当年每年刷新一次');
+  assert.equal(callCount('/data-stats/charging/queryMonthStats'), 1);
+  assert.ok(calls.some(c => c.body.month === curMonth));
+  assert.ok(!calls.some(c => c.body.month === prevMonth));
+
+  // 失败隔离：当月统计返回 1004 时只记录该错误，其它接口仍正常保存，主游标不动
+  failMonthStats = true;
+  calls.length = 0;
+  const prevOk = second.status.lastOk;
+  const third = await syncChargeExtras(s.env);
+  assert.equal(third.ok, false);
+  assert.ok(third.status.errors.some(x => x.includes('code=1004')), JSON.stringify(third.status.errors));
+  assert.equal(third.status.lastOk, prevOk, '部分失败不应刷新 lastOk');
+  assert.equal(third.status.counts.price, 1, '其它接口应继续成功');
+  assert.equal(third.status.counts.piles, 1);
+  failMonthStats = false;
 });

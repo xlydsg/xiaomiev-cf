@@ -6,6 +6,13 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (v, d = 1) => v == null || v === '' ? '—' : Number(v).toFixed(d);
 const pad2 = n => String(n).padStart(2, '0');
+// 接口数字常以字符串返回；转数值失败时返回 null，避免页面出现 NaN
+const nfin = v => { if (v == null || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
+const fmtNum = (v, d = 1, unit = '') => { const n = nfin(v); return n == null ? '—' : `${num(n, d)}${unit ? ' ' + unit : ''}`; };
+// 兼容秒级时间戳（如部分充电订单的 createTime）
+const extraTime = v => { const t = parseTime(v); if (t == null) return null; return t < 1e11 ? t * 1000 : t; };
+const fmtExtraTime = v => { const t = extraTime(v); if (t == null) return '—'; const p = cst(t); return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`; };
+const fmtMs = (v, digits = 1) => { const n = nfin(v); return n == null ? '—' : num(n / 60000, digits); };
 // 页面时间一律按北京时间（Asia/Shanghai）展示，与浏览器所在时区无关
 const TZ = 'Asia/Shanghai';
 const TZ_FMT = new Intl.DateTimeFormat('en-CA', {
@@ -333,6 +340,9 @@ async function render() {
         <div class="card"><h3>车辆与同步</h3>${infoGrid([
           ['车辆', V.vehicle?.carName || V.vehicle?.carModel || '未绑定'],
           ['车型 / 车牌', `${V.vehicle?.carModel || '—'} · ${V.vehicle?.carPlate || '—'}`],
+          ['车机 OTA', V.vehicle?.otaVersion || '—'],
+          ['整车版本', V.vehicle?.version || '—'],
+          ['远程控制 / 位置权限', `${V.vehicle?.hasRemoteControlPermission ? '有' : '无或无权限'} · ${V.vehicle?.hasCarPositionPermission ? '有' : '无或无权限'}`],
           ['智驾占比', noa.adMileagePercent ? `${noa.adMileagePercent}%（${noa.adMileage ?? '—'} km）` : '—'],
           ['座舱温度', st.inTemp != null ? `${num(st.inTemp, 0)}°C${st.targetTemp != null ? ' · 设定 ' + num(st.targetTemp, 0) + '°C' : ''}` : '—'],
           ['同步状态', stageLabel(phase)],
@@ -403,15 +413,40 @@ async function render() {
       if (!box) return;
       const perf = selected?.drivingPerformance || [];
       const eperf = selected?.energyPerformance || [];
-      const body = selected ? `${infoGrid([
-        ['开始', dt(selected.tripStartTime)],
-        ['结束', dt(selected.tripEndTime)],
-        ['起点', selected.tripStartLocation || '—'],
-        ['终点', selected.tripEndLocation || '—'],
-        ['里程 / 时长', `${num(Number(selected.drivingMileage || 0) / 1000, 2)} km · ${num(Number(selected.drivingDuration || 0) / 60000, 1)} 分钟`],
-        ['平均 / 最高车速', `${num(selected.avgSpeed, 1)} / ${num(selected.maxSpeed, 0)} km/h`],
-        ['能耗 / NOA', `${num(selected.tripEnergyConsumption, 1)} kWh · ${num(Number(selected.noaMileage || 0) / 1000, 1)} km`],
-      ])}${perf.length ? `<p class="trip-scores"><span>驾驶评分</span>${perf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}</b></em>`).join('')}</p>` : ''}${eperf.length ? `<p class="trip-scores"><span>能耗构成</span>${eperf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}%</b></em>`).join('')}</p>` : ''}` : '<p class="muted">暂无行程详情</p>';
+      let body = '<p class="muted">暂无行程详情</p>';
+      if (selected) {
+        // 已入库但此前没展示的行程详情字段：总耗电/怠速耗电/LCC/NOA 时长与占比/纯电与混动里程占比
+        const extra = [];
+        const tp = nfin(selected.totalPowerConsumption);
+        if (tp != null) extra.push(['总耗电', `${num(tp, 1)} kWh`]);
+        const idle = nfin(selected.idlePowerConsumption);
+        if (idle != null) extra.push(['怠速耗电', `${num(idle, 1)} kWh`]);
+        const lccM = nfin(selected.lccAccMileage);
+        if (lccM != null) {
+          const lccMs = nfin(selected.lccAccDuration);
+          const lccPct = nfin(selected.lccAccMileagePercent);
+          extra.push(['LCC 辅助驾驶', `${num(lccM / 1000, 1)} km · ${lccMs == null ? '—' : num(lccMs / 60000, 1)} 分钟${lccPct == null ? '' : `（里程占比 ${num(lccPct, 0)}%）`}`]);
+        }
+        const noaMs = nfin(selected.noaDuration);
+        if (noaMs != null) {
+          const noaPct = nfin(selected.noaDurationPercent);
+          extra.push(['NOA 时长', `${num(noaMs / 3600000, 1)} 小时${noaPct == null ? '' : `（时长占比 ${num(noaPct, 0)}%）`}`]);
+        }
+        const noaPct = nfin(selected.noaMileagePercent);
+        if (noaPct != null) extra.push(['NOA 里程占比', `${num(noaPct, 0)}%`]);
+        const elecPct = nfin(selected.elecMileagePercent), hybPct = nfin(selected.hybridMileagePercent);
+        if (elecPct != null || hybPct != null) extra.push(['纯电 / 混动里程占比', `${elecPct == null ? '—' : num(elecPct, 0) + '%'} / ${hybPct == null ? '—' : num(hybPct, 0) + '%'}`]);
+        const extraHtml = extra.length ? `<div class="ce-detail-block"><div class="ce-subhead">更多行程数据</div>${infoGrid(extra)}</div>` : '';
+        body = `${infoGrid([
+          ['开始', dt(selected.tripStartTime)],
+          ['结束', dt(selected.tripEndTime)],
+          ['起点', selected.tripStartLocation || '—'],
+          ['终点', selected.tripEndLocation || '—'],
+          ['里程 / 时长', `${num(Number(selected.drivingMileage || 0) / 1000, 2)} km · ${num(Number(selected.drivingDuration || 0) / 60000, 1)} 分钟`],
+          ['平均 / 最高车速', `${num(selected.avgSpeed, 1)} / ${num(selected.maxSpeed, 0)} km/h`],
+          ['能耗 / NOA', `${num(selected.tripEnergyConsumption, 1)} kWh · ${num(Number(selected.noaMileage || 0) / 1000, 1)} km`],
+        ])}${extraHtml}${perf.length ? `<p class="trip-scores"><span>驾驶评分</span>${perf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}</b></em>`).join('')}</p>` : ''}${eperf.length ? `<p class="trip-scores"><span>能耗构成</span>${eperf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}%</b></em>`).join('')}</p>` : ''}`;
+      }
       box.innerHTML = `<h3>选中行程详情</h3>${body}`;
     };
     const paintReplayBar = (map, pts) => {
@@ -541,6 +576,121 @@ async function render() {
   }
 
   if (v === 'charging') {
+    let ce = null;
+    try { ce = await api('/api/charge-extras'); }
+    catch (e) { ce = { months: [], years: [], price: null, piles: [], publicOrders: [], homeChargingSessions: [], status: null, loadError: e.message }; }
+    if (seq !== renderSeq) return;
+    const extras = ce || {};
+    const officialMonths = extras.months || [];
+    const officialYears = extras.years || [];
+    const priceCfg = extras.price || null;
+    const homePiles = extras.piles || [];
+    const homeSessions = (extras.homeChargingSessions || []).slice().sort((a, b) => (extraTime(b.chargingStartTime) || 0) - (extraTime(a.chargingStartTime) || 0));
+    const publicOrders = (extras.publicOrders || []).slice().sort((a, b) => (extraTime(b.createTime) || 0) - (extraTime(a.createTime) || 0));
+    const ces = extras.status || null;
+    const money = v => { const n = nfin(v); return n == null ? '—' : `¥${n.toFixed(2)}`; };
+    const truthyFlag = v => v === true || v === 1 || v === '1' || v === 'true';
+    const activePrice = kind => !priceCfg ? null : nfin(kind === 'AC' ? (truthyFlag(priceCfg.useCustomAcPrice) ? priceCfg.customAcPrice : priceCfg.defaultAcPrice) : (truthyFlag(priceCfg.useCustomDcPrice) ? priceCfg.customDcPrice : priceCfg.defaultDcPrice));
+    const latestYear = officialYears[0] || null;
+    const monthCards = officialMonths.map(m => {
+      const daysList = Array.isArray(m.dayDetails) ? m.dayDetails : [];
+      const activeDays = daysList.filter(d => (nfin(d.acEnergy) || 0) + (nfin(d.dcEnergy) || 0) > 0).length;
+      const ym = String(m.month || '');
+      const avgDay = activeDays > 0 ? (nfin(m.totalChargeEnergy) || 0) / activeDays : null;
+      return `<div class="record-card">
+        <div class="record-top">
+          <div><div class="record-date">官方充电月报</div><div class="record-time">${esc(ym.slice(0, 4))}年${esc(ym.slice(4, 6))}月</div></div>
+          <div class="record-value">${esc(fmtNum(m.totalChargeEnergy, 1, 'kWh'))}</div>
+        </div>
+        <div class="month-grid">
+          <div><span>估算费用</span><b>${esc(money(m.totalPrice))}</b></div>
+          <div><span>交流慢充</span><b>${esc(fmtNum(m.totalAcEnergy, 1, 'kWh'))}</b></div>
+          <div><span>直流快充</span><b>${esc(fmtNum(m.totalDcEnergy, 1, 'kWh'))}</b></div>
+          <div><span>有充电天数</span><b>${daysList.length ? `${activeDays} 天` : '—'}</b></div>
+          <div><span>有充电日均</span><b>${esc(fmtNum(avgDay, 1, 'kWh'))}</b></div>
+        </div>
+      </div>`;
+    });
+    const yearCards = officialYears.map(y => `<div class="record-card">
+      <div class="record-top">
+        <div><div class="record-date">官方充电年报</div><div class="record-time">${esc(y.year)} 年</div></div>
+        <div class="record-value">${esc(fmtNum(y.totalChargeEnergy, 1, 'kWh'))}</div>
+      </div>
+      <div class="month-grid">
+        <div><span>年度估算费用</span><b>${esc(money(y.totalPrice))}</b></div>
+        <div><span>交流慢充</span><b>${esc(fmtNum(y.totalAcEnergy, 1, 'kWh'))}</b></div>
+        <div><span>直流快充</span><b>${esc(fmtNum(y.totalDcEnergy, 1, 'kWh'))}</b></div>
+      </div>
+    </div>`);
+    const officialHtml = `<div class="card">
+      <div class="card-head"><h3>官方充电统计与费用</h3><span class="card-meta">来自小米充电统计接口 · 费用为官方估算（人民币元）</span></div>
+      ${officialMonths.length || officialYears.length
+        ? `${yearCards.length ? `<div class="record-cards">${yearCards.join('')}</div>` : ''}${monthCards.length ? `<div class="record-cards">${monthCards.join('')}</div>` : ''}`
+        : '<p class="muted">暂无官方充电统计；点上方「拉取充电统计 / 费用 / 家充桩」后显示。</p>'}
+      <p class="note">月度/年度合计与费用以小米接口原始返回为准；「有充电天数」按日明细中非零电量统计。</p>
+    </div>`;
+    const priceHtml = priceCfg ? `<div class="card"><div class="card-head"><h3>充电电价配置</h3><span class="card-meta">小米 App 保存的估算单价</span></div>
+      <div class="info-grid">
+        ${infoCard('当前交流单价', activePrice('AC') == null ? '—' : `${num(activePrice('AC'), 2)} 元/kWh`, { stat: true, tone: 'data' })}
+        ${infoCard('当前直流单价', activePrice('DC') == null ? '—' : `${num(activePrice('DC'), 2)} 元/kWh`, { stat: true, tone: 'data' })}
+        ${infoCard('默认交流 / 直流', `${fmtNum(priceCfg.defaultAcPrice, 2)} / ${fmtNum(priceCfg.defaultDcPrice, 2)} 元/kWh`)}
+        ${infoCard('自定义交流', truthyFlag(priceCfg.useCustomAcPrice) ? `${fmtNum(priceCfg.customAcPrice, 2)} 元/kWh` : '未启用')}
+        ${infoCard('自定义直流', truthyFlag(priceCfg.useCustomDcPrice) ? `${fmtNum(priceCfg.customDcPrice, 2)} 元/kWh` : '未启用')}
+      </div>
+      <p class="note">这里只读取小米 App 已有的电价配置；费用估算以官方统计接口返回的 totalPrice 为准，本页不自行改写官方口径。</p>
+    </div>` : '';
+    const pileWord = (v, yes, no) => v == null ? '—' : (Number(v) === 1 ? yes : Number(v) === 0 ? no : `状态码 ${v}`);
+    const pileCards = homePiles.map(p => {
+      const info = p.info || {}, st = p.stats || {}, cars = p.cars || [];
+      const sessions = homeSessions.filter(s => String(s.equipmentId) === String(p.equipmentId));
+      const statusBits = [];
+      if (p.onlineStatus != null) statusBits.push(`在线：${pileWord(p.onlineStatus, '在线', '离线')}`);
+      if (p.bindStatus != null) statusBits.push(`绑定：${pileWord(p.bindStatus, '已绑定', '未绑定')}`);
+      if (p.upgrade) statusBits.push('有固件更新');
+      return `<div class="record-card">
+        <div class="record-top">
+          <div><div class="record-date">小米家用充电桩</div><div class="record-time">${esc(p.name || '未命名家充桩')}</div></div>
+          <div class="record-value">${esc(fmtNum(st.monthChargingQuantity, 1, 'kWh'))}</div>
+        </div>
+        <div class="record-tags">${statusBits.map(x => `<span class="tag">${esc(x)}</span>`).join('')}<span class="tag">本月电量</span><span class="tag">本年 ${esc(fmtNum(st.yearChargingQuantity, 1, 'kWh'))}</span></div>
+        <div class="month-grid">
+          <div><span>当前功率</span><b>${esc(fmtNum(info.chargingPower, 2, 'kW'))}</b></div>
+          <div><span>固件版本</span><b>${esc(info.firmwareVersion || '—')}</b></div>
+          <div><span>设备型号</span><b>${esc(info.equipmentModel || '—')}</b></div>
+          <div><span>信号强度</span><b>${esc(info.signalLevel == null ? '—' : String(info.signalLevel))}</b></div>
+          <div><span>充电会话</span><b>${sessions.length} 条</b></div>
+          <div><span>绑定车辆</span><b>${cars.length ? esc(cars.map(c => c.name || c.carPlate || '车辆').join('、')) : '—'}</b></div>
+        </div>
+        ${p.equipmentId ? `<div class="record-foot"><span>设备 ID</span><span class="muted">${esc(String(p.equipmentId).replace(/.(?=.{4})/g, '•'))}</span></div>` : ''}
+      </div>`;
+    });
+    const homeSessionCards = homeSessions.slice(0, 24).map(s => `<div class="record-card">
+      <div class="record-top">
+        <div><div class="record-date">家充桩充电会话</div><div class="record-time">${esc(fmtExtraTime(s.chargingStartTime))}</div></div>
+        <div class="record-value">${esc(fmtNum(s.chargingQuantity, 1, 'kWh'))}</div>
+      </div>
+      <div class="record-tags"><span class="tag">实际充电 ${esc(fmtNum(s.time, 0, '分钟'))}</span><span class="muted">结束 ${esc(fmtExtraTime(s.chargingEndTime))}</span></div>
+      ${s.errorCode ? `<div class="record-foot"><span class="err">异常码 ${esc(s.errorCode)}</span></div>` : ''}
+    </div>`);
+    const pileHtml = homePiles.length
+      ? `<div class="card"><h3>小米家用充电桩</h3><div class="record-cards">${pileCards.join('')}</div>${homeSessionCards.length ? `<div class="card-head"><h3>家充桩充电会话</h3><span class="card-meta">共 ${homeSessions.length} 条，显示最近 ${Math.min(24, homeSessions.length)} 条</span></div><div class="record-cards">${homeSessionCards.join('')}</div>` : '<p class="note">未拉到该充电桩的充电会话（可能时间范围内没有记录或无权限）。</p>'}<p class="note">月度/年度电量来自小米家充桩统计；会话中的「实际充电」取小米 time 字段（分钟），“结束”为 chargingEndTime，插枪窗口可能更长。</p></div>`
+      : `<div class="card"><h3>小米家用充电桩</h3><p class="muted">${ces ? (ces.counts && ces.counts.piles === 0 ? '本次拉取未发现该账号绑定的小米家用充电桩。' : '暂无家充桩数据。') : '尚未拉取家充桩数据；点上方按钮后显示。'}</p></div>`;
+    const validOrders = publicOrders.filter(o => Number(o.orderStatus) === 50);
+    const orderEnergy = validOrders.reduce((s, o) => s + (nfin(o.energy) || 0), 0);
+    const orderFee = validOrders.reduce((s, o) => s + (nfin(o.fee) || 0), 0);
+    const orderStatusText = v => Number(v) === 50 ? '已完成' : Number(v) === 60 ? '已取消 / 零电量' : `状态码 ${v ?? '—'}`;
+    const orderCards = publicOrders.slice(0, 24).map(o => `<div class="record-card">
+      <div class="record-top">
+        <div><div class="record-date">公共充电订单</div><div class="record-time">${esc(o.stationName || '充电站')}</div></div>
+        <div class="record-value">${esc(money(o.fee))}</div>
+      </div>
+      <div class="record-tags"><span class="tag ${Number(o.orderStatus) === 50 ? 'tag-dc' : ''}">${esc(orderStatusText(o.orderStatus))}</span><span class="muted">${esc(fmtExtraTime(o.createTime))} · ${esc(fmtNum(o.energy, 1, 'kWh'))}</span>${nfin(o.points?.pointsCount) > 0 ? `<span class="tag">积分 ${esc(num(nfin(o.points.pointsCount), 0))}</span>` : ''}${(nfin(o.card?.cardDeductAmount) || 0) > 0 ? `<span class="tag">卡券抵扣 ${esc(money(o.card.cardDeductAmount))}</span>` : ''}</div>
+    </div>`);
+    const ordersHtml = `<div class="card"><div class="card-head"><h3>公共充电订单</h3><span class="card-meta">已完成 ${validOrders.length} 笔 · 充电 ${num(orderEnergy, 1)} kWh · 订单费用 ${money(orderFee)}</span></div>
+      ${publicOrders.length ? `<div class="record-cards">${orderCards.join('')}</div><p class="note">共 ${publicOrders.length} 条小米超充/合作快充订单，显示最近 ${Math.min(24, publicOrders.length)} 条；费用为订单接口原始 fee，卡券抵扣单独展示。</p>` : '<p class="muted">暂无公共充电订单；若账号没有使用过小米公共充电服务也可能为空。</p>'}
+    </div>`;
+    const ceStatusLine = ces ? (ces.lastOk ? `上次成功更新 ${fmtSync(ces.lastOk)}` : (ces.lastRun ? `上次尝试 ${fmtSync(ces.lastRun)}${ces.ok === false ? '（部分失败）' : ''}` : '')) : '';
+    const ceErrors = ces?.errors?.length ? `<details class="cursor-detail"><summary>部分充电项目未拉到（${ces.errors.length}）</summary><pre class="json">${esc(ces.errors.join('\n'))}</pre></details>` : '';
     const cf = state.chargeFilter || 'all';
     const shown = charges.filter(x => cf === 'all' || (cf === 'DC' ? x.type === 'DC' : x.type !== 'DC'));
     const totalEnergy = shown.reduce((s, x) => s + Number(x.energy || 0), 0);
@@ -576,11 +726,38 @@ async function render() {
         ${kpi('总充电电量', num(totalEnergy, 1), '原始 energy 字段汇总', 'kWh')}
         ${kpi('累计充电时长', num(totalDuration / 3600, 1), '原始 duration 字段（秒）', '小时')}
         ${kpi('入电池电量', num(shown.reduce((s, x) => s + Number(x.batteryEnergy || 0), 0), 1), '原始 batteryEnergy 字段', 'kWh')}
+        ${kpi('官方估算充电费用', latestYear ? money(latestYear.totalPrice) : '—', latestYear ? `${latestYear.year} 年，官方统计口径` : '拉取充电统计后显示', '')}
       </div>
+      <div class="card">
+        <div class="card-head"><h3>小米充电统计 · 费用 · 家充桩</h3><span class="card-meta">${esc(ceStatusLine)}</span></div>
+        <p class="note">只读接口：官方月/年充电统计与估算费用、电价配置、公共充电订单、小米家用充电桩及充电会话。仅点击下面按钮时请求小米，不会加入每小时自动同步；请勿频繁点击。</p>
+        <div class="toolbar"><button id="ceRefresh" class="btn primary" type="button">拉取充电统计 / 费用 / 家充桩</button><span class="hint">${ces ? `已保存 ${ces.errorCount ? '（有 ' + ces.errorCount + ' 项失败）' : ''}` : '尚未拉取'}</span></div>
+        ${ceErrors}
+      </div>
+      ${officialHtml}
+      ${priceHtml}
+      ${ordersHtml}
+      ${pileHtml}
       <div class="toolbar">${[['all', '全部记录'], ['DC', '快充'], ['AC', '慢充']].map(([k, label]) => `<button class="btn ${cf === k ? 'primary' : ''}" data-cf="${k}">${label}</button>`).join('')}</div>
       <div class="card"><h3>月度充电电量（kWh）</h3>${bars(Object.entries(byMonth).sort((a, b) => a[0].localeCompare(b[0])).map(([m, e]) => ({ m, e })), x => x.m.slice(2).replace('-', '/'), x => x.e, 12, ' kWh')}</div>
       ${cards.length ? `<div class="record-cards">${cards.join('')}</div>` : empty('暂无充电记录，请先同步')}`;
     $$('[data-cf]', c).forEach(b => b.onclick = () => { state.chargeFilter = b.dataset.cf; render(); });
+    const ceBtn = $('#ceRefresh');
+    if (ceBtn) ceBtn.onclick = async () => {
+      if (ceBtn.disabled) return;
+      ceBtn.disabled = true;
+      const oldText = ceBtn.textContent;
+      ceBtn.textContent = '正在拉取小米充电数据…';
+      try {
+        const r = await api('/api/charge-extras/sync', { method: 'POST' });
+        toast(r.ok ? '充电统计 / 费用 / 家充桩已更新' : '已保存可获取的数据，部分项目失败或无权限');
+        await render();
+      } catch (e) {
+        toast('拉取充电数据失败：' + e.message);
+        ceBtn.disabled = false;
+        ceBtn.textContent = oldText;
+      }
+    };
     bindBars(c);
     return;
   }
@@ -778,9 +955,33 @@ async function render() {
       ${exGroup('速度', ['topSpeed', 'fastestAvg', 'slowestAvg'])}
     </div>` : '';
     const monthsDesc = months.slice().reverse();
+    const pctVal = v => { const n = nfin(v); return n == null ? null : Math.max(0, Math.min(100, n)); };
+    const compRow = (label, v) => {
+      const p = pctVal(v); if (p == null) return '';
+      return `<div class="ce-comp-row"><span>${esc(label)}</span><div class="ce-comp-track"><i style="width:${p}%"></i></div><b>${esc(num(p, 0))}%</b></div>`;
+    };
+    const sumNoa = key => months.reduce((s, m) => s + (nfin(m.noaStats?.[key]) || 0), 0);
+    const hasNoa = months.some(m => m.noaStats && (nfin(m.noaStats.adMileage) != null || nfin(m.noaStats.adDuration) != null));
+    const noaSummaryHtml = hasNoa ? `<div class="card"><h3>智驾总览（已入库月报合计）</h3>
+      <div class="info-grid">
+        ${infoCard('智驾里程', num(sumNoa('adMileage'), 1), { unit: 'km', stat: true, tone: 'data' })}
+        ${infoCard('智驾时长', num(sumNoa('adDuration') / 3600000, 1), { unit: '小时', stat: true })}
+        ${infoCard('高速 NOA', num(sumNoa('hnoaMileage'), 1), { unit: 'km' })}
+        ${infoCard('城市 NOA', num(sumNoa('cnoaMileage'), 1), { unit: 'km' })}
+        ${infoCard('基础辅助', num(sumNoa('basicPilotMileage'), 1), { unit: 'km' })}
+        ${infoCard('自动泊车', num(sumNoa('apaCnt'), 0), { unit: '次' })}
+        ${infoCard('代客泊车', num(sumNoa('avpCnt'), 0), { unit: '次' })}
+      </div>
+      <p class="note">按已入库的每月 queryMonthStats.noaStats 汇总，仅包含小米月报给出的字段；未出月报的当月不计入。</p>
+    </div>` : '';
     const cards = monthsDesc.map(m => {
-      const cs = m.commonStats || {}, es = m.energyStats || {}, ds = m.dayStats || {};
+      const cs = m.commonStats || {}, es = m.energyStats || {}, ds = m.dayStats || {}, noa = m.noaStats || null;
       const ym = String(m.month || m.key || '');
+      const hasNoaMonth = noa && ['adMileage', 'adDuration', 'hnoaMileage', 'cnoaMileage', 'basicPilotMileage', 'apaCnt', 'avpCnt'].some(k => nfin(noa[k]) != null);
+      const comp = [['驱动', es.drivingEnergyPercent], ['温控', es.tempCtrlEnergyPercent], ['车载设备', es.deviceEnergyPercent], ['其他', es.otherEnergyPercent]]
+        .map(([label, v]) => compRow(label, v)).join('');
+      const hasFuel = ['avgFuelConsumption', 'totalFuelConsumption', 'elecMileagePercent', 'hybridMileagePercent'].some(k => (nfin(es[k]) || 0) > 0);
+      const pctSuffix = v => nfin(v) == null ? '' : ` · ${esc(num(nfin(v), 0))}%`;
       return `<div class="record-card">
         <div class="record-top">
           <div>
@@ -795,11 +996,29 @@ async function render() {
           <div><span>最佳能耗</span><b>${esc(num(es.bestEnergyConsumption, 1))}</b></div>
           <div><span>总耗电</span><b>${esc(num(es.totalEnergyConsumption, 1))} kWh</b></div>
           <div><span>单次最远</span><b>${esc(num(ds.maxTripMileage, 1))} km</b></div>
+          <div><span>单次最久</span><b>${esc(fmtMs(ds.maxTripDuration, 1))} 分钟</b></div>
         </div>
+        ${hasNoaMonth ? `<div class="ce-detail-block"><div class="ce-subhead">智驾细分</div><div class="month-grid">
+          <div><span>智驾里程</span><b>${esc(fmtNum(noa.adMileage, 1, 'km'))}</b></div>
+          <div><span>智驾时长</span><b>${esc(fmtNum(nfin(noa.adDuration) == null ? null : nfin(noa.adDuration) / 3600000, 1, '小时'))}</b></div>
+          <div><span>高速 NOA</span><b>${esc(fmtNum(noa.hnoaMileage, 1, 'km'))}${pctSuffix(noa.hnoaMileagePercent)}</b></div>
+          <div><span>城市 NOA</span><b>${esc(fmtNum(noa.cnoaMileage, 1, 'km'))}${pctSuffix(noa.cnoaMileagePercent)}</b></div>
+          <div><span>基础辅助</span><b>${esc(fmtNum(noa.basicPilotMileage, 1, 'km'))}${pctSuffix(noa.basicPilotMileagePercent)}</b></div>
+          <div><span>自动泊车</span><b>${esc(fmtNum(noa.apaCnt, 0, '次'))}</b></div>
+          <div><span>代客泊车</span><b>${esc(fmtNum(noa.avpCnt, 0, '次'))}</b></div>
+        </div></div>` : ''}
+        ${comp ? `<div class="ce-detail-block"><div class="ce-subhead">能耗构成</div><div class="ce-comp-list">${comp}</div></div>` : ''}
+        ${hasFuel ? `<div class="ce-detail-block"><div class="ce-subhead">燃油 / 里程结构</div><div class="month-grid">
+          <div><span>平均油耗</span><b>${esc(fmtNum(es.avgFuelConsumption, 1, 'L/100km'))}</b></div>
+          <div><span>总油耗</span><b>${esc(fmtNum(es.totalFuelConsumption, 1, 'L'))}</b></div>
+          <div><span>纯电里程占比</span><b>${esc(fmtNum(es.elecMileagePercent, 0, '%'))}</b></div>
+          <div><span>混动里程占比</span><b>${esc(fmtNum(es.hybridMileagePercent, 0, '%'))}</b></div>
+        </div></div>` : ''}
       </div>`;
     });
     c.innerHTML = `
       ${exCardHtml}
+      ${noaSummaryHtml}
       <div class="card"><h3>月度里程趋势（km）</h3>${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 14, ' km')}</div>
       ${cards.length ? `<div class="record-cards">${cards.join('')}</div>` : empty('暂无月度统计，请先同步')}`;
     bindBars(c);
@@ -859,8 +1078,18 @@ async function render() {
         infoCard('上次远程启动', st.lastRemoteStart ? fmtSync(st.lastRemoteStart) : '—'),
       ] },
     ];
+    const veh = V.vehicle || {};
+    const cold = veh.coldTirePressure || {};
+    const vehicleInfoItems = [
+      infoCard('OTA 版本', veh.otaVersion || '—'),
+      infoCard('整车版本', veh.version || '—'),
+      infoCard('标准冷胎压', cold.kPa != null ? `${num(cold.kPa, 0)} kPa` : (cold.bar != null ? `${num(cold.bar, 1)} bar` : '—')),
+      infoCard('远程控制权限', veh.hasRemoteControlPermission == null ? '—' : (veh.hasRemoteControlPermission ? '有' : '无'), { tone: veh.hasRemoteControlPermission ? 'ok' : 'warn' }),
+      infoCard('位置权限', veh.hasCarPositionPermission == null ? '—' : (veh.hasCarPositionPermission ? '有' : '无'), { tone: veh.hasCarPositionPermission ? 'ok' : 'warn' }),
+    ];
     c.innerHTML = groups.map(g => `<div class="card"><div class="card-head"><h3>${esc(g.title)}</h3>${g.meta ? `<span class="card-meta">${esc(g.meta)}</span>` : ''}</div><div class="info-grid">${g.items.join('')}</div></div>`).join('')
-      + '<p class="note page-note">字段来自 refreshResults 的 iids 数组，每次同步刷新一次；仅展示含义已确认且有值的状态。</p>';
+      + `<div class="card"><div class="card-head"><h3>车辆资料（已入库）</h3><span class="card-meta">来自车辆列表原始数据</span></div><div class="info-grid">${vehicleInfoItems.join('')}</div></div>`
+      + '<p class="note page-note">车况字段来自 refreshResults 的 iids 数组，每次同步刷新一次；仅展示含义已确认且有值的状态。车辆资料与权限来自 getUserCarListV3。</p>';
     return;
   }
 
