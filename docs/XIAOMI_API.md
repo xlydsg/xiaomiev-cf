@@ -21,7 +21,9 @@
 ## 2. 小米 ICCC 业务接口（均为 POST + JSON）
 
 Base：`https://mobile.iccc.xiaomiev.com/mobile`
-鉴权头：`Cookie: serviceToken=<token>;cUserId=<xiaomiUserId>`、`User-Agent: Runner/25121723 CFNetwork/3860.300.31 Darwin/25.2.0`、`Content-Type: application/json; charset=UTF-8`
+鉴权头：`Cookie: serviceToken=<token>;cUserId=<xiaomiUserId>;ph=<iccc_app_api_ph>[;slh=<iccc_app_api_slh>];ssecurity=<ssecurity>`、`User-Agent: okhttp/3.14.9`、`request-source: app`、`mobileid: <uuid>`、`deviceostype: android`、`devicevendor: Xiaomi`、`devicemodel: 25128PNA1C`、`deviceappversion: 2.3.25`、`deviceappversioncode: 26040914` 等安卓设备头。
+
+> **关键：先注册车云设备会话**：首次调用车辆/行程等业务接口前，必须先 `POST /clientbusiness/IcccUserDeviceService/loginDevice`（请求体含 `infoBoxGroups:["interact","notice","car","chosen"]` 与 `deviceAppVersion/deviceModel/deviceOsType/deviceOsVersion/deviceVendor`）。若跳过 `loginDevice` 或缺少 `ph`/`ssecurity` Cookie 与安卓 `device*` 请求头（尤其使用 iOS UA 搭配 `an_` 设备号），`getUserCarListV3` 会返回 HTTP 401 `{"code":1003,"message":"…在其他设备上登录"}`。项目已在扫码成功回调与每轮同步 `cars` 阶段自动调用 `loginDevice`。
 
 | 能力 | 路径 | 请求体 | 响应要点 |
 |---|---|---|---|
@@ -102,7 +104,7 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 | `trip/dataPage` | 总览统计，一份 | `summary` | — |
 | `trip/list` | 逐日行程列表，每日一行 | `dayStr` / `tripId` | `YYYY-MM-DD` |
 | `trip/detail` | 单次行程详情（含起终点经纬度、评分、能耗、NOA） | `tripId` | 由时间戳推导 |
-| `trip/track` | 单次行程 GPS 轨迹点（`locationTrack[]`） | `tripId` | 由时间戳推导 |
+| `trip/track` | 单次行程 GPS 轨迹点（`locationTrack[]`） | `tripId` | 轨迹点 `locationTrack[0].times`（`YYYY-MM-DD HH:mm:ss` 取日期部分） |
 | `queryChargeMonths` | 充电月份范围，一份 | `months` | — |
 | `charge/month` | 月度充电汇总 | `month` | `YYYY-MM` |
 | `charge/record` | 单次充电记录 | `chargeId` 或 `startTime_energy` | `YYYY-MM-DD` |

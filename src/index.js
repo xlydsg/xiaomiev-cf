@@ -1,5 +1,5 @@
 // xiaomiev-cf · Cloudflare Worker 入口
-import { qrInit, qrPoll } from './xiaomi.js';
+import { qrInit, qrPoll, loginDevice } from './xiaomi.js';
 import { loadAuth, saveAuth, getState, setState } from './store.js';
 import { syncStep } from './sync.js';
 import { signSession, verifySession, sha256Hex } from './crypto.js';
@@ -16,8 +16,11 @@ async function authed(request, env) {
   return verifySession(env.AUTH_SECRET, m?.[1] || '');
 }
 
-const clearCookie = () => `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
-const setCookie = token => `${SESSION_COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800`;
+// 本地 HTTP（局域网 / EasyTier 内网 IP）下浏览器会拒绝带 Secure 的 Cookie；
+// 仅当本地启动器显式传入 LOCAL_HTTP='1' 时省略 Secure，Cloudflare 部署默认仍带 Secure。
+const cookieBase = env => `HttpOnly;${env?.LOCAL_HTTP === '1' ? '' : ' Secure;'} SameSite=Lax; Path=/`;
+const clearCookie = env => `${SESSION_COOKIE}=; ${cookieBase(env)}; Max-Age=0`;
+const setCookie = (env, token) => `${SESSION_COOKIE}=${token}; ${cookieBase(env)}; Max-Age=604800`;
 
 // 管理账号：用户名来自 D1 settings.admin_username 或 Secret ADMIN_USERNAME（默认 admin）
 // 密码摘要 = SHA256(AUTH_SECRET + ':' + 用户名 + ':' + 明文)，永不存明文
@@ -49,11 +52,11 @@ async function handleApi(request, env, url) {
     if (!env.AUTH_SECRET || !(await checkCredentials(env, username ?? 'admin', password))) return err('用户名或密码错误', 401);
     const token = await signSession(env.AUTH_SECRET);
     return new Response(JSON.stringify({ ok: true, username: await getAdminUser(env) }), {
-      headers: { 'Content-Type': 'application/json', 'Set-Cookie': setCookie(token) },
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Set-Cookie': setCookie(env, token) },
     });
   }
-  if (path === '/api/logout') {
-    return new Response(JSON.stringify({ ok: true }), { headers: { 'Set-Cookie': clearCookie() } });
+  if (path === '/api/logout' && request.method === 'POST') {
+    return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie(env) } });
   }
   if (path === '/api/session') return json({ ok: await authed(request, env) });
   if (!(await authed(request, env))) return err('未登录', 401);
@@ -211,7 +214,7 @@ async function handleApi(request, env, url) {
       "INSERT INTO settings (key, value, updated_at) VALUES ('password_hash', ?, ?), ('admin_username', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
     ).bind(hash, ts, nextUser, ts).run();
     return new Response(JSON.stringify({ ok: true, username: nextUser }), {
-      headers: { 'Content-Type': 'application/json', 'Set-Cookie': clearCookie() },
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie(env) },
     });
   }
 
@@ -227,6 +230,8 @@ async function handleApi(request, env, url) {
     const res = await qrPoll(s.lp, s.deviceId);
     if (!res.scanned) return json({ scanned: false });
     await saveAuth(env.DB, env.AUTH_SECRET, res.auth);
+    // 扫码成功后立即注册车云设备会话，提前暴露设备/风控问题，而不是留到同步时莫名 401
+    await loginDevice(res.auth);
     await setState(env.DB, 'qr_session', null);
     return json({ scanned: true, userId: res.auth.userId });
   }
@@ -237,9 +242,13 @@ async function handleApi(request, env, url) {
 
   // 同步（手动触发，分步推进，控制单次 CPU 与子请求）
   if (path === '/api/sync' && request.method === 'POST') {
-    let last;
-    for (let i = 0; i < 4; i++) last = await syncStep(env, i > 0);
-    return json({ ok: true, cursor: last });
+    const run = async () => {
+      let last;
+      for (let i = 0; i < 4; i++) last = await syncStep(env, i > 0);
+      return json({ ok: true, cursor: last });
+    };
+    // 本地自托管模式注入 runExclusiveSync，保证手动同步与后台定时同步互斥，不会并发写坏游标
+    return typeof env.runExclusiveSync === 'function' ? await env.runExclusiveSync(run) : await run();
   }
 
   // 原始记录查询（分页，返回小米原格式 JSON）
@@ -275,7 +284,7 @@ async function handleApi(request, env, url) {
   if (path === '/api/export') {
     const rows = await env.DB.prepare('SELECT source, biz_key, vid, occurred_on, raw_json, r2_key, first_seen, updated_at FROM raw_records ORDER BY id').all();
     return new Response(JSON.stringify({ exportedAt: new Date().toISOString(), records: rows.results || [] }, null, 2), {
-      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': 'attachment; filename="xiaomiev-cf-backup.json"' },
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="xiaomiev-cf-backup.json"' },
     });
   }
 
@@ -403,10 +412,11 @@ export default {
 
   // Cron：自动批量补拉缺失历史（每次推进有限步）
   async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => {
+    const work = async () => {
       for (let i = 0; i < 4; i++) {
         try { await syncStep(env, i > 0); } catch (e) { break; }
       }
-    })());
+    };
+    ctx.waitUntil(typeof env.runExclusiveSync === 'function' ? env.runExclusiveSync(work) : work());
   },
 };

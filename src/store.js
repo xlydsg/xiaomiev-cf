@@ -9,9 +9,17 @@ export function formatDate(raw) {
   if (typeof raw === 'number' && raw > 1e11) {
     return new Date(raw).toISOString().slice(0, 10);
   }
-  const s = String(raw);
-  if (/^\d{8}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(2, 4)}-${s.slice(4, 6)}`;
-  if (/^\d{6}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(2, 4)}`;
+  const s = String(raw).trim();
+  if (/^\d{8}$/.test(s)) {
+    const m = Number(s.slice(4, 6)), d = Number(s.slice(6, 8));
+    if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+    return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  }
+  if (/^\d{6}$/.test(s)) {
+    const m = Number(s.slice(4, 6));
+    if (m < 1 || m > 12) return null;
+    return `${s.slice(0, 4)}-${s.slice(4, 6)}`;
+  }
   if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
   if (/^\d{4}-\d{2}$/.test(s)) return s.slice(0, 7);
   return null;
@@ -42,10 +50,18 @@ export function metaFor(source, obj, vid) {
       bizKey = String(o.dayStr || o.tripId || '');
       occurredOn = formatDate(o.dayStr || o.tripStartTime || o.startTime);
       break;
-    case 'trip/detail':
-    case 'trip/track':
+    case 'trip/detail': {
       bizKey = String(o.tripId || d.tripId || '');
       occurredOn = formatDate(o.tripStartTime || o.startTime || o.createTime);
+      break;
+    }
+    case 'trip/track':
+      bizKey = String(o.tripId || d.tripId || '');
+      {
+        // trip/track 顶层无时间字段，时间在轨迹点 locationTrack[i].times（如 "YYYY-MM-DD HH:mm:ss"）
+        const firstPt = Array.isArray(o.locationTrack) && o.locationTrack.length ? o.locationTrack[0] : null;
+        occurredOn = formatDate(o.tripStartTime || o.startTime || o.createTime || (firstPt && (firstPt.times || firstPt.time)));
+      }
       break;
     case 'queryChargeMonths':
       bizKey = 'months';

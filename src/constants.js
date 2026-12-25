@@ -5,7 +5,18 @@ export const SID = 'iccc_app_api';
 export const CALLBACK = `${ICCC_BASE}/sts`;
 export const APP_PACKAGE = 'com.mi.car.mobile';
 
-export const UA_HTTP = 'Runner/25121723 CFNetwork/3860.300.31 Darwin/25.2.0';
+// ICCC 业务接口采用与 Passport 一致的安卓设备画像；
+// 原版曾用 iOS UA (CFNetwork/Darwin) 配安卓 an_ 设备号且不注册 loginDevice，导致车云返回 1003/HTTP 401。
+export const UA_HTTP = 'okhttp/3.14.9';
+export const ICCC_DEVICE = {
+  model: '25128PNA1C',
+  osVersion: 'BP2A.250605.031.A3',
+  androidSdk: '36',
+  appVersion: '2.3.25',
+  appVersionCode: '26040914',
+  vendor: 'Xiaomi',
+  osType: 'android',
+};
 export const UA_PASSPORT =
   'Dalvik/2.1.0 (Linux; U; Android 15; 25128PNA1C Build/BP2A.250605.031.A3) ' +
   'APP/car.mobile APPV/26040914 MK/WGlhb21pIDE1IFVsdHJh ' +

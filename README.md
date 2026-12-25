@@ -9,6 +9,8 @@
 
 > 接口与字段说明见 **[docs/XIAOMI_API.md](docs/XIAOMI_API.md)**。
 
+> **想在本地电脑跑（不上 Cloudflare，支持局域网 / EasyTier 访问）**：本仓库已内置零依赖本地模式（Node + 内置 SQLite），直接 `npm start` 即可，详见 **[LOCAL.md](LOCAL.md)**。
+
 ## 界面预览
 
 > 截图来自本地沙箱部署环境；车牌、地点名称、地图轨迹等敏感信息均已脱敏处理。

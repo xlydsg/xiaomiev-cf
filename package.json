@@ -1,0 +1,14 @@
+{
+  "name": "xiaomiev-local",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "小米汽车数据台账（本地 Node + SQLite 自托管模式，支持局域网 / EasyTier）",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --test-isolation=none tests/local.test.mjs"
+  }
+}

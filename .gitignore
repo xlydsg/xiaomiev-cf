@@ -22,3 +22,7 @@ node_modules/
 dist/
 coverage/
 .DS_Store
+
+# 本地 Node 自托管数据与配置
+data/
+.env.local

@@ -1,6 +1,6 @@
 // 增量同步引擎：按小米真实 ICCC 协议逐条原格式保存，自动补拉缺失历史
 // 单次执行受 Workers Free 限制（10ms CPU / 50 子请求），靠游标分步推进
-import { api, decodeVid } from './xiaomi.js';
+import { api, decodeVid, loginDevice } from './xiaomi.js';
 import { saveRaw, saveRawBatch, exists, getState, setState, loadAuth, saveAuth, saveVehicle } from './store.js';
 import { refreshAuth } from './xiaomi.js';
 import { SYNC_BATCH } from './constants.js';
@@ -57,10 +57,8 @@ function expandChargeMonths(d) {
 
 function recentDays(count = 7) {
   const out = [];
-  const base = new Date();
   for (let i = 0; i < count; i++) {
-    const d = new Date(base.getTime() - i * 86400000);
-    out.push(`${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}`);
+    out.push(cstDay(-i));
   }
   return out;
 }
@@ -104,6 +102,9 @@ export async function syncStep(env, skipRefresh = false) {
 
     // 阶段 1：车辆列表（vid 由 encodeVin 解码）
     if (cur.phase === 'cars') {
+      // 注册 ICCC 车云设备会话（每个完整同步周期及刚换 token 后先注册，再拉业务数据）
+      await loginDevice(auth);
+      steps++;
       const resp = await api.getCarList(auth);
       const cars = [...(resp?.data?.ownCarList || []), ...(resp?.data?.authorizedCarList || [])];
       await saveRawBatch(db, 'getUserCarListV3', cars);
@@ -146,7 +147,17 @@ export async function syncStep(env, skipRefresh = false) {
       if (cur.monthIdx >= cur.months.length) {
         const rows = await db.prepare("SELECT raw_json FROM raw_records WHERE source='queryMonthStats'").all();
         const active = activeDaysFromStats((rows.results || []).map(r => JSON.parse(r.raw_json)));
-        cur.activeDays = [...new Set([...active, ...recentDays(7)])].sort();
+        // 当月月报未生成时 queryTripMonths 不含当月：把本月 1 号到今天全部补入，
+        // 否则会出现“上月月报覆盖不到、近 7 天也覆盖不到”的月中行程空窗。
+        const curMonth = cstDay(0).slice(0, 6);
+        const todayStr = cstDay(0);
+        const monthDays = [];
+        for (let d = 1; d <= 31; d++) {
+          const ds = `${curMonth}${pad2(d)}`;
+          if (ds > todayStr) break;
+          monthDays.push(ds);
+        }
+        cur.activeDays = [...new Set([...active, ...monthDays, ...recentDays(7)])].sort();
         cur.dayIdx = 0;
       }
       return await commit(cur.monthIdx < cur.months.length ? 'month_stats' : 'data_page');
@@ -178,9 +189,12 @@ export async function syncStep(env, skipRefresh = false) {
 
     // 阶段 6：逐月补拉充电记录（一次可返回多个月，逐条原格式保存）
     if (cur.phase === 'charges') {
+      const currentMonth = cstDay(0).slice(0, 6);
       while (budget() && cur.chargeIdx < cur.chargeMonths.length) {
         const month = cur.chargeMonths[cur.chargeIdx++];
-        if (cur.doneChargeMonths.includes(month) || (await exists(db, 'charge/month', month))) continue;
+        if (cur.doneChargeMonths.includes(month)) continue;
+        // 当月充电每次完整周期重拉一次，避免当月后续充电记录因 exists 去重而漏掉；历史月份拉到后不再重复请求
+        if (month !== currentMonth && (await exists(db, 'charge/month', month))) continue;
         const resp = await api.getChargeList(auth, vid, month, 1);
         for (const m of Array.isArray(resp?.data) ? resp.data : []) {
           if (!m?.month) continue;
@@ -209,24 +223,34 @@ export async function syncStep(env, skipRefresh = false) {
     if (!Array.isArray(cur.emptyDays)) cur.emptyDays = [];
     if (cur.phase === 'trip_days') {
       const cutoff = cstDay(-TRIP_DETAIL_RETENTION_DAYS);
+      const recentSet = new Set(recentDays(7));
       while (budget() && cur.dayIdx < cur.activeDays.length) {
         const day = cur.activeDays[cur.dayIdx++];
         const expired = day < cutoff;
         // 超出保留期且此前已确认无明细：不再请求
         if (expired && cur.emptyDays.includes(day)) continue;
-        if (!(await exists(db, 'trip/list', day))) {
-          const resp = await api.getTripList(auth, vid, day, 1);
-          const list = Array.isArray(resp?.data) ? resp.data : [];
-          for (const d of list) {
-            await saveRaw(db, 'trip/list', d, vid);
-            for (const t of d?.carTripList || []) {
-              if (t?.tripId) cur.pendingTrips.push(String(t.tripId));
-            }
-          }
-          // 超窗日期空响应即确认无明细，记入游标避免后续每次同步重复请求
-          if (expired && !list.length) cur.emptyDays.push(day);
-          steps++;
+        const isRecent = recentSet.has(day);
+        // 近 7 天每次完整周期都重拉，保证当天/近期新行程持续补入；更早日期已有本地记录则保留归档不重拉，
+        // 既避免覆盖已攒下的超窗历史，也控制每小时上游请求量。
+        if (!isRecent && (await exists(db, 'trip/list', day))) continue;
+        const resp = await api.getTripList(auth, vid, day, 1);
+        // 只有业务码正常且 data 明确为数组时才采信；异常 code / null / 非数组响应一律报错，绝不误记 emptyDays
+        if (resp && resp.code != null && resp.code !== 0 && resp.code !== 200) {
+          throw new Error(`trip/list ${day} 业务错误 code=${resp.code}`);
         }
+        if (!Array.isArray(resp?.data)) {
+          throw new Error(`trip/list ${day} 返回格式异常（data 非数组），未记入跳过列表`);
+        }
+        const list = resp.data;
+        for (const d of list) {
+          await saveRaw(db, 'trip/list', d, vid);
+          for (const t of d?.carTripList || []) {
+            if (t?.tripId) cur.pendingTrips.push(String(t.tripId));
+          }
+        }
+        // 仅确认超窗日期明确返回空数组时才记入跳过列表，避免上游临时异常造成永久漏拉
+        if (expired && list.length === 0 && !cur.emptyDays.includes(day)) cur.emptyDays.push(day);
+        steps++;
       }
       cur.pendingTrips = [...new Set(cur.pendingTrips || [])];
       return await commit(cur.dayIdx < cur.activeDays.length ? 'trip_days' : 'details');

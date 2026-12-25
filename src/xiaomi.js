@@ -1,5 +1,5 @@
 // 小米 Passport 扫码协议 + ICCC 数据接口（Cloudflare Workers Fetch 实现）
-import { ICCC_BASE, ACCOUNT_BASE, SID, CALLBACK, APP_PACKAGE, UA_HTTP, UA_PASSPORT, CAR_VIEW_LIST, REFRESH_IIDS } from './constants.js';
+import { ICCC_BASE, ACCOUNT_BASE, SID, CALLBACK, APP_PACKAGE, UA_HTTP, UA_PASSPORT, ICCC_DEVICE, CAR_VIEW_LIST, REFRESH_IIDS } from './constants.js';
 
 export function parseXiaomi(text) {
   return JSON.parse(text.replace(/^\s*&&&START&&&/, '').replace('&&&START&&&', ''));
@@ -65,8 +65,8 @@ export async function qrPoll(lpUrl, deviceId) {
     serviceToken,
     cUserId,
     xiaomiUserId: cUserId,
-    ph: cookies[`${SID}_ph`] || '',
-    slh: cookies[`${SID}_slh`] || '',
+    ph: cookies[`${SID}_ph`] || cookies.ph || '',
+    slh: cookies[`${SID}_slh`] || cookies.slh || '',
     deviceId,
     mobileId: crypto.randomUUID(),
   };
@@ -94,29 +94,74 @@ export async function refreshAuth(auth) {
     ssecurity: d.ssecurity || auth.ssecurity,
     cUserId: auth.cUserId || c.cUserId || d.cUserId || '',
     xiaomiUserId: auth.xiaomiUserId || auth.cUserId || c.cUserId || d.cUserId || '',
-    ph: c[`${SID}_ph`] || auth.ph,
-    slh: c[`${SID}_slh`] || auth.slh,
+    ph: c[`${SID}_ph`] || c.ph || auth.ph,
+    slh: c[`${SID}_slh`] || c.slh || auth.slh,
+  };
+}
+
+function icccHeaders(auth) {
+  const cUserId = auth.xiaomiUserId || auth.cUserId;
+  const cookies = [`serviceToken=${auth.serviceToken}`, `cUserId=${cUserId}`];
+  // 实测需要携带 ph / slh（若有）/ ssecurity 才会被 ICCC 认可
+  if (auth.ph) cookies.push(`ph=${auth.ph}`, `${SID}_ph=${auth.ph}`);
+  if (auth.slh) cookies.push(`slh=${auth.slh}`, `${SID}_slh=${auth.slh}`);
+  if (auth.ssecurity) cookies.push(`ssecurity=${auth.ssecurity}`);
+  return {
+    'Content-Type': 'application/json; charset=UTF-8',
+    'User-Agent': UA_HTTP,
+    'accept': 'application/json, text/plain, */*',
+    'accept-language': 'zh-CN',
+    'request-source': 'app',
+    'mobileid': auth.mobileId || '00000000-0000-0000-0000-000000000000',
+    'deviceostype': ICCC_DEVICE.osType,
+    'devicevendor': ICCC_DEVICE.vendor,
+    'devicemodel': ICCC_DEVICE.model,
+    'deviceosversion': ICCC_DEVICE.osVersion,
+    'androidsdkversion': ICCC_DEVICE.androidSdk,
+    'deviceappversion': ICCC_DEVICE.appVersion,
+    'deviceappversionname': ICCC_DEVICE.appVersion,
+    'deviceappversioncode': ICCC_DEVICE.appVersionCode,
+    'devicereleasechannel': '1',
+    'devicepackagetype': '1',
+    'Cookie': cookies.join('; '),
   };
 }
 
 // 4) 调用 ICCC 业务接口
 export async function apiCall(path, body, auth) {
   if (!auth?.serviceToken) throw new Error('未登录小米账号');
-  const cUserId = auth.xiaomiUserId || auth.cUserId;
-  if (!cUserId) throw new Error('缺少 cUserId，请重新扫码绑定设备');
+  if (!(auth.xiaomiUserId || auth.cUserId)) throw new Error('缺少 cUserId，请重新扫码绑定设备');
   const r = await fetch(ICCC_BASE + path, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'User-Agent': UA_HTTP,
-      'Cookie': `serviceToken=${auth.serviceToken};cUserId=${cUserId}`,
-    },
+    headers: icccHeaders(auth),
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(`ICCC ${path} HTTP ${r.status}`);
-  const d = await r.json();
+  const text = await r.text();
+  let d = null;
+  try { d = JSON.parse(text); } catch { /* 非 JSON 响应在下面统一报错 */ }
+  if (!r.ok) {
+    // 透传上游错误原因（如 1003 在其他设备登录 / 设备未注册），避免只看到干巴巴的 HTTP 401
+    const upstreamMsg = d?.message || d?.desc || '';
+    throw new Error(`ICCC ${path} HTTP ${r.status}${upstreamMsg ? '：' + upstreamMsg : ''}`);
+  }
+  if (!d) throw new Error(`ICCC ${path} 返回非 JSON 数据（HTTP ${r.status}）`);
   if (d?.code === 401) throw new Error('小米登录态失效，请重新扫码');
   return d;
+}
+
+// 4b) 注册车云设备会话：必须先于车辆/行程接口调用，否则 getUserCarListV3 会返回 401 code=1003
+export async function loginDevice(auth) {
+  return apiCall('/clientbusiness/IcccUserDeviceService/loginDevice', {
+    infoBoxGroups: ['interact', 'notice', 'car', 'chosen'],
+    pushType: '',
+    regId: '',
+    supportDuration: 1,
+    deviceAppVersion: ICCC_DEVICE.appVersion,
+    deviceModel: ICCC_DEVICE.model,
+    deviceOsType: ICCC_DEVICE.osType,
+    deviceOsVersion: ICCC_DEVICE.osVersion,
+    deviceVendor: ICCC_DEVICE.vendor,
+  }, auth);
 }
 
 export const api = {
