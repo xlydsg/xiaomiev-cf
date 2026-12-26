@@ -704,3 +704,45 @@ test('自动同步默认关闭：不联网不触发；设置页开启后才定�
   const stored = await s.env.DB.prepare("SELECT value FROM settings WHERE key='auto_sync_enabled'").first();
   assert.equal(stored.value, '0');
 });
+
+test('里程视图：缺月报的月份用行程列表日汇总补齐，实时里程保留尾点并单独给出行程合计', async (t) => {
+  const s = await startLocalServer({
+    port: 0, host: '127.0.0.1', dbPath: path.join(tmpDir, 'mileage-view-test.db'),
+    envFilePath: null, credentials: { ADMIN_PASSWORD, AUTH_SECRET }, autoSync: false, log: false,
+  });
+  t.after(async () => { await s.close(); });
+  const cstNow = new Date(Date.now() + 8 * 3600000);
+  const y = cstNow.getUTCFullYear(), m = cstNow.getUTCMonth() + 1, d = cstNow.getUTCDate();
+  const today = `${y}${pad2(m)}${pad2(d)}`, todayIso = `${y}-${pad2(m)}-${pad2(d)}`;
+  const prev = new Date(Date.UTC(y, m - 2, 1));
+  const py = prev.getUTCFullYear(), pm = prev.getUTCMonth() + 1, pMonth = `${py}${pad2(pm)}`;
+
+  await saveRaw(s.env.DB, 'queryMonthStats', {
+    month: pMonth, commonStats: { monthMileage: '10.0' },
+    dayStats: { dayMileages: [{ date: `${pMonth}01`, mileage: '5.0' }, { date: `${pMonth}02`, mileage: '5.0' }] },
+  }, 'vid-mileage');
+  await saveRaw(s.env.DB, 'trip/list', {
+    dayStr: today, summary: { dayDrivingMileage: 2500 },
+    carTripList: [{ tripId: 'mileage-trip-1', drivingMileage: 2500, drivingDuration: 600000, tripStartTime: Date.now() - 3600000 }],
+  }, 'vid-mileage');
+  await saveRaw(s.env.DB, 'refreshResults', { iids: [{ iid: '13.2.1', value: 15, timestamp: Date.now() }] }, 'vid-mileage');
+
+  const base = `http://127.0.0.1:${s.port}`;
+  const login = await fetch(base + '/api/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = cookieHeader(login.headers.get('set-cookie'));
+  const v = await (await fetch(base + '/api/views', { headers: { Cookie: cookie } })).json();
+  assert.ok(v.mileage, '应返回里程视图');
+  assert.deepEqual(v.mileage.provisionalMonths, [`${y}-${pad2(m)}`], '当前月没有月报时应标为行程列表暂补');
+  const last = v.mileage.points[v.mileage.points.length - 1];
+  assert.equal(last[0], todayIso);
+  assert.equal(last[1], 12.5, '10 km 月报 + 2.5 km 行程列表日汇总');
+  assert.equal(v.mileage.statsThrough, todayIso);
+  assert.equal(v.mileage.current, 15);
+  assert.deepEqual(v.mileage.tail, [todayIso, 15], '最后一天已补日数据时仍应保留实时里程尾点');
+  assert.equal(v.mileage.tripKm, 2.5);
+  assert.equal(v.mileage.tripCount, 1);
+});

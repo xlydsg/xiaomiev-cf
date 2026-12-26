@@ -92,7 +92,7 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 | 充电记录 | 每次含电量、时长、交直流、时间，可跨月批量返回 | 核心数据源，全量补拉 |
 | 行程明细 | 服务端滚动清理：`trip/list`、`trip/detail`、`trip/track` 仅保留最近 365 天（更早日期返回 `code 200, data []`；`direction` 仅接受 `1`）；月度统计 `queryMonthStats` 可查约 14 个月 | 按活跃日增量补拉列表，再逐条补详情与轨迹；超出 365 天且已确认无明细的活跃日记入游标永久跳过 |
 | 实时车况 | 电量、续航、总里程、车速、档位、座舱空调、门锁/后备箱、四车窗、四轮胎压、远程启动（共 24 项 iid） | 每次同步刷新 |
-| 当月月报 | `queryTripMonths` 不含当月；直接请求 `queryMonthStats` 当月时 `commonStats` / `dayStats` 均为 `null`（月报未生成） | 里程曲线末段以实时总里程 `13.2.1` 锚定 |
+| 当月月报 | `queryTripMonths` 不含当月；直接请求 `queryMonthStats` 当月时 `commonStats` / `dayStats` 均为 `null`（月报未生成） | 里程曲线缺月报的月份用 `trip/list` 的 `summary.dayDrivingMileage` 暂补；末段仍以实时总里程 `13.2.1` 锚定 |
 | 哨兵/AI 助手 | 需额外权限或外部 AI 服务 | 暂不实现 |
 
 ## 4. 常见字段与单位（小米原格式，不转换入库）
@@ -158,7 +158,7 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 
 **充电扩展同步（不属于主同步游标）**：`POST /api/charge-extras/sync`（本地模式与主同步共用 `runExclusiveSync` 串行队列）→ `syncChargeExtras()`；`GET /api/charge-extras` 返回合并视图；本地启动器把结果写入 `sync_state['charge_extras_status']`。调用次数受控：历史月份/年份已有记录则跳过，当月/当年统计、电价配置和家充桩列表每次重拉，家充桩历史近 365 天，公共订单分页上限 20×50。前端在充电页手动点按钮触发，不自动轮询，也不受「自动同步」设置影响。
 
-**累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
+**累计里程曲线（`/api/views` 的 `mileage`）**：优先用 `queryMonthStats.dayStats.dayMileages` 的月报每日里程（km）逐日累加；对还没有月报、但已入库 `trip/list` 的月份，用每日 `summary.dayDrivingMileage`（米→km）暂补并记入 `provisionalMonths`，不改写原始记录。接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail, provisionalMonths, tripKm, tripCount }`；前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程（即使补齐后的最后一天就是今天，当日同 x 的尾点仍保留）。注意小米三套数字口径并不完全一致：月报 `commonStats.monthMileage`、行程列表/详情合计、实时里程表 `13.2.1` 可能有差额（例如未计入行程记录的短距离移动、月报更新时间差）；前端分别展示并说明，不能把差额直接当成“当月未汇总”或漏同步。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
 
 **行程之最（前端 `/api/extremes`）**：基于全部 `trip/detail` 用 SQL `json_extract` 仅取起止时间、里程、时长、均速、最高速与起终点，计算单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达（时刻 HH:mm，非日期）、最高速度、最快 / 最慢均速，并返回对应 `tripId` 供点击跳转行程。最高速度仅统计里程 ≥ 10 km 的行程，过滤短途 GPS 瞬时跳变（无符合条件行程时回退全量）。
 

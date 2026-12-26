@@ -209,7 +209,8 @@ function drawMileageChart(data) {
     if (!r.width) return;
     const px = (ev.clientX - r.left) / r.width * W;
     let best = 0, bd = Infinity;
-    for (let i = 0; i < all.length; i++) { const d = Math.abs(x(all[i][0]) - px); if (d < bd) { bd = d; best = i; } }
+      // 尾点可能与最后一个日累计点同一天（x 相同）；用 <= 让鼠标停在当天时优先显示「当前总里程」
+      for (let i = 0; i < all.length; i++) { const d = Math.abs(x(all[i][0]) - px); if (d <= bd) { bd = d; best = i; } }
     const p = all[best], pxp = x(p[0]), pyp = y(p[1]);
     cur.setAttribute('x1', pxp.toFixed(1)); cur.setAttribute('x2', pxp.toFixed(1)); cur.style.display = '';
     hd.setAttribute('cx', pxp.toFixed(1)); hd.setAttribute('cy', pyp.toFixed(1)); hd.style.display = '';
@@ -237,6 +238,9 @@ function drawMileageChart(data) {
 async function loadViews() {
   const [views, s, cfg] = await Promise.all([api('/api/views'), api('/api/auth/status'), api('/api/config')]);
   state.views = views; state.cursor = s.cursor; state.bound = s.bound; state.config = cfg; state.extremes = null;
+  // 同步后行程详情/轨迹可能新增：必须让页面重新拉取，否则仪表盘计数已更新、行程页仍用旧详情缓存
+  state.geo = null;
+  state.trackCache.clear();
   const v = views.vehicle;
   const vehicleText = v ? `${v.carName || v.carModel || '已绑定车辆'}` : '未绑定车辆';
   $('#vehicleBadge').textContent = vehicleText;
@@ -324,6 +328,31 @@ async function render() {
     const phase = state.cursor?.phase || 'cars';
     const lastSync = fmtSync(state.cursor?.lastOk || state.cursor?.lastRun);
     const mileage = V.mileage || null;
+    const detailCount = Number((V.counts || []).find(x => x.source === 'trip/detail')?.n || 0);
+    const tripKmSum = trips.reduce((s, t) => s + (Number(t.drivingMileage) || 0) / 1000, 0);
+    const officialMonthKeys = new Set(months.map(m => String(m.month || m.key).replace('-', '')));
+    const tripKmByMonth = new Map();
+    for (const t of trips) {
+      const mm = String(t.dayStr || dayKeyOf(t.tripStartTime).replace(/-/g, '')).slice(0, 6);
+      if (!/^\d{6}$/.test(mm)) continue;
+      tripKmByMonth.set(mm, (tripKmByMonth.get(mm) || 0) + (Number(t.drivingMileage) || 0) / 1000);
+    }
+    const provisionalMonths = [...tripKmByMonth.keys()].filter(mm => !officialMonthKeys.has(mm)).sort()
+      .map(mm => ({ month: mm, commonStats: { monthMileage: tripKmByMonth.get(mm) }, provisional: true }));
+    const monthBars = [...months, ...provisionalMonths].sort((a, b) => String(a.month || a.key).localeCompare(String(b.month || b.key)));
+    const monthBarLabel = x => { const mm = String(x.month || x.key); return mm.slice(2, 4) + '/' + mm.slice(4, 6) + (x.provisional ? '*' : ''); };
+    const chartKm = mileage?.points?.length ? mileage.points[mileage.points.length - 1][1] : null;
+    const liveKm = nfin(totalMileage);
+    const mileageGap = liveKm != null ? liveKm - tripKmSum : null;
+    const monthDiffs = months.map(m => {
+      const mm = String(m.month || m.key).replace('-', '');
+      const reported = nfin(m.commonStats?.monthMileage), measured = tripKmByMonth.get(mm);
+      if (reported == null || measured == null) return null;
+      const diff = measured - reported;
+      if (Math.abs(diff) < 0.05) return null;
+      return `${mm.slice(0, 4)}-${mm.slice(4, 6)} 月报 ${num(reported, 1)} km / 行程 ${num(measured, 1)} km（差 ${num(diff, 1)} km）`;
+    }).filter(Boolean);
+    const provisionalText = provisionalMonths.map(x => `${x.month.slice(0, 4)}-${x.month.slice(4, 6)}（${num(x.commonStats.monthMileage, 1)} km）`).join('、');
     const todayStart = new Date(nowCST() + 'T00:00:00+08:00').getTime();
     const since30 = Date.now() - 30 * 86400000;
     const t30 = trips.filter(t => Number(t.tripStartTime) > since30);
@@ -337,17 +366,18 @@ async function render() {
         ${kpi('累计里程', totalMileage != null ? num(totalMileage, 0) : '—', sum.stat?.carBindDays ? '绑定 ' + sum.stat.carBindDays + ' 天' : '当前总里程', 'km')}
         ${kpi('平均电耗', energy.avyEnergyConsumption ? num(energy.avyEnergyConsumption) : '—', energy.title ? energy.title + ' · 排名 ' + energy.rank : '', 'kWh/100km')}
         ${kpi('充电次数', charges.length, '累计 ' + num(chargeEnergy) + ' kWh', '次')}
-        ${kpi('近期行程', trips.length, latestTrip ? dt(latestTrip.tripStartTime) : '按活跃日逐日补拉', '条')}
+        ${kpi('行程列表', trips.length, detailCount < trips.length ? `已入库详情 ${detailCount} 条 · 待补 ${trips.length - detailCount} 条` : (detailCount > 0 ? `详情已齐（${detailCount} 条）` : (latestTrip ? dt(latestTrip.tripStartTime) : '按活跃日逐日补拉')), '条')}
       </div>
       <div class="card chart-card">
         <div class="card-head"><h3>累计里程增长曲线</h3><span class="card-meta">${totalMileage != null ? '当前 ' + num(totalMileage, 0) + ' km' : ''}${mileage?.statsThrough ? ' · 统计至 ' + esc(mileage.statsThrough) : ''}</span></div>
         <div id="mileageChart" class="mileage-wrap"></div>
         <p class="note">${mileage?.points?.length
-          ? `按日累加月度统计的每日里程（${esc(mileage.points[0][0])} 至 ${esc(mileage.statsThrough)}）${mileage.tail ? `，累计 ${esc(num(mileage.points[mileage.points.length - 1][1], 0))} km；当月月报未生成，末段虚线按实时总里程 ${esc(num(mileage.current, 0))} km 衔接（差额 ${esc(num(mileage.current - mileage.points[mileage.points.length - 1][1], 0))} km 为当月尚未汇总的里程）` : ''}。`
+          ? `按日累加小米月报的每日里程${provisionalMonths.length ? `；${esc(provisionalText)} 月报尚未生成，暂用行程列表每日汇总补齐` : ''}，曲线累计 ${esc(num(chartKm, 1))} km${mileage.tail ? `；虚线接到实时里程表 ${esc(num(mileage.current, 1))} km（差 ${esc(num(mileage.current - chartKm, 1))} km）` : ''}。`
           : '同步月度统计后即可生成累计里程曲线。'}</p>
+        ${mileage?.points?.length ? `<p class="note">里程口径：实时里程表 <b>${esc(num(liveKm, 1))} km</b>；行程列表 ${trips.length} 条合计 <b>${esc(num(tripKmSum, 2))} km</b>${mileageGap != null ? `（差 ${esc(num(Math.abs(mileageGap), 2))} km）` : ''}${monthDiffs.length ? `；小米月报与行程列表也有差：${esc(monthDiffs.join('；'))}` : ''}。这些是上游不同统计口径造成的差额（例如未计入行程记录的短距离移动或月报更新时差），不是漏同步。</p>` : ''}
       </div>
       <div class="grid2">
-        <div class="card"><h3>近 12 个月里程（km）</h3>${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 12, ' km')}</div>
+        <div class="card"><h3>近 12 个月里程（km）</h3>${bars(monthBars, monthBarLabel, x => Number(x.commonStats?.monthMileage || 0), 12, ' km')}${provisionalMonths.length ? `<p class="note">* 带星号的月份月报未生成，暂按行程列表合计；月报与行程列表合计本身也可能略有差异。</p>` : ''}</div>
         <div class="card"><h3>车辆与同步</h3>${infoGrid([
           ['车辆', V.vehicle?.carName || V.vehicle?.carModel || '未绑定'],
           ['车型 / 车牌', `${V.vehicle?.carModel || '—'} · ${V.vehicle?.carPlate || '—'}`],
@@ -385,6 +415,7 @@ async function render() {
     const allDays = [...new Set(details.map(d => dayKeyOf(d.tripStartTime)).filter(Boolean))].sort().reverse();
     c.innerHTML = `
       <div class="kpis" id="tripKpis"></div>
+      ${details.length < trips.length ? `<p class="note trip-sync-note">行程列表共 ${trips.length} 条，当前已入库详情 ${details.length} 条，还有 ${trips.length - details.length} 条待补。点左上角「立即同步」继续补齐后会全部显示在这里。</p>` : ''}
       <div class="card" id="tripFilterCard">
         <h3>筛选行程</h3>
         <div class="fp-selects" id="tripDateSelects"></div>

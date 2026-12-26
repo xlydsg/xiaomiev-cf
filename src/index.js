@@ -379,16 +379,31 @@ async function handleApi(request, env, url) {
       remoteStart: numOrNull(iidVal('13.11.4')), lastRemoteStart: numOrNull(iidVal('13.11.5')),
       timestamp: iids[0]?.timestamp || null,
     };
-    // 累计里程曲线：逐日里程来自 queryMonthStats.dayStats.dayMileages；
-    // 当月月报未生成时以实时总里程（iid 13.2.1）作为末段锚点
+    // 累计里程曲线：优先 queryMonthStats.dayStats.dayMileages 的官方月报日数据；
+    // 当月（或其它尚无月报的月份）暂用 trip/list 的 summary.dayDrivingMileage（米）每日汇总补齐；
+    // 小米月报、行程列表与实时里程表（iid 13.2.1）口径并不完全一致，差额由前端单独说明。
     const dayMileage = new Map();
+    const reportMonths = new Set();
     for (const row of monthRows) {
       const list = row.data?.dayStats?.dayMileages || [];
+      let validDays = 0;
       for (const d of Array.isArray(list) ? list : []) {
         const s = String(d?.date || '');
         if (!/^\d{8}$/.test(s)) continue;
         dayMileage.set(`${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`, Number(d.mileage) || 0);
+        validDays++;
       }
+      if (validDays > 0) reportMonths.add(String(row.data?.month || row.key || '').replace('-', ''));
+    }
+    const provisionalMonths = new Set();
+    for (const row of tripRows) {
+      const s = String(row.data?.dayStr || row.key || '').replace(/-/g, '');
+      if (!/^\d{8}$/.test(s) || reportMonths.has(s.slice(0, 6))) continue;
+      const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+      const meters = Number(row.data?.summary?.dayDrivingMileage);
+      if (dayMileage.has(iso) || !Number.isFinite(meters) || meters < 0) continue;
+      dayMileage.set(iso, Number((meters / 1000).toFixed(3)));
+      provisionalMonths.add(`${s.slice(0, 4)}-${s.slice(4, 6)}`);
     }
     const days = [...dayMileage.keys()].sort();
     const mileagePoints = [];
@@ -405,7 +420,10 @@ async function handleApi(request, env, url) {
       statsThrough: lastStatDay,
       current: currentMileage,
       today: todayCST,
-      tail: currentMileage != null && lastStatDay && todayCST > lastStatDay && currentMileage > mileagePoints[mileagePoints.length - 1][1]
+      provisionalMonths: [...provisionalMonths].sort(),
+      // 补齐后的最后一天可能已经是今天；此时实时里程仍可能大于日汇总累计（未计入行程的里程），
+      // 所以用 >= 保留与今日同 x 的虚线尾点（前端用 <= 选择尾点显示当前总里程）。
+      tail: currentMileage != null && lastStatDay && todayCST >= lastStatDay && currentMileage > mileagePoints[mileagePoints.length - 1][1]
         ? [todayCST, currentMileage] : null,
     };
     const charges = chargeRows.map(x => ({ ...x.data, key: x.key, date: x.date }))
@@ -416,6 +434,8 @@ async function handleApi(request, env, url) {
       for (const t of list) trips.push({ ...t, dayStr: row.data.dayStr, summary: row.data.summary || null });
     }
     trips.sort((a, b) => Number(b.tripStartTime || 0) - Number(a.tripStartTime || 0));
+    mileage.tripKm = Math.round(trips.reduce((s, t) => s + (Number(t.drivingMileage) || 0), 0) / 10) / 100;
+    mileage.tripCount = trips.length;
     const counts = await env.DB.prepare('SELECT source, COUNT(*) AS n FROM raw_records GROUP BY source').all();
     return json({
       vehicle: cars[0]?.data || null,
