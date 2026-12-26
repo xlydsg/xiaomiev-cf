@@ -80,6 +80,16 @@ const STAGES = {
   trip_days: '补拉行程列表', details: '补拉行程详情与轨迹', done: '已完成',
 };
 const stageLabel = p => STAGES[p] || p || '未开始';
+// 手动同步每次只推进 4 小批；把本轮游标进度直白展示出来，避免看起来像“没同步/同步失败”
+const syncProgressOf = c => {
+  if (!c) return null;
+  const totalDays = Array.isArray(c.activeDays) ? c.activeDays.length : 0;
+  const doneDays = Math.max(0, Math.min(totalDays, Number(c.dayIdx) || 0));
+  const pending = Array.isArray(c.pendingTrips) ? c.pendingTrips.length : 0;
+  if (c.phase === 'trip_days') return { short: `行程列表 ${doneDays}/${totalDays} 天`, text: `行程列表已拉 ${doneDays}/${totalDays} 天，已发现待补行程 ${pending} 条` };
+  if (c.phase === 'details' && pending > 0) return { short: `待补详情 ${pending} 条`, text: `行程列表已拉完 ${totalDays} 天，待补行程详情与轨迹 ${pending} 条` };
+  return null;
+};
 const mm = 'YYYY-MM';
 let state = { view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false,
   config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, autoSyncEnabled: false, amapKeyConfigured: false }, geo: null,
@@ -305,6 +315,7 @@ async function render() {
   const months = (V.months || []).slice().sort((a, b) => String(a.month || a.key).localeCompare(String(b.month || b.key)));
   const charges = V.charges || [];
   const trips = V.trips || [];
+  const prog = syncProgressOf(state.cursor);
 
   if (v === 'dashboard') {
     const totalMileage = st.totalMileage ?? sum.stat?.totalMileage;
@@ -347,7 +358,7 @@ async function render() {
           ['座舱温度', st.inTemp != null ? `${num(st.inTemp, 0)}°C${st.targetTemp != null ? ' · 设定 ' + num(st.targetTemp, 0) + '°C' : ''}` : '—'],
           ['同步状态', stageLabel(phase)],
           ['最后同步', lastSync],
-        ])}${state.cursor?.lastError ? `<p class="err note">同步异常：${esc(state.cursor.lastError)}</p>` : ''}</div>
+        ])}${state.cursor?.lastError ? `<p class="err note">同步异常：${esc(state.cursor.lastError)}</p>` : ''}${prog ? `<p class="note sync-progress">本轮进度：${esc(prog.text)}。<b>这不是失败</b>，继续点击左上角「立即同步」补齐；每次点击只推进一批。</p>` : ''}</div>
       </div>
       <div class="grid2">
         <div class="card"><h3>今日行车简报</h3>${infoGrid([
@@ -1122,7 +1133,9 @@ async function render() {
             ${infoCard('当前阶段', stageLabel(s.cursor?.phase))}
             ${infoCard('原始记录', totalRecords, { unit: '条' })}
             ${infoCard('自动同步', autoSync ? '已开启' : '已关闭（仅手动）')}
+            ${infoCard('本轮同步进度', prog ? prog.short : (s.cursor?.lastError ? '上次失败' : '—'))}
           </div>
+          ${prog ? `<p class="note sync-progress">${esc(prog.text)}。每次「立即同步」只推进一批，继续点击即可补齐，这不是失败。</p>` : ''}
           <div class="toolbar"><button id="autoSyncToggle" class="btn ${autoSync ? 'primary' : ''}" type="button">${autoSync ? '自动同步：已开启（点击关闭）' : '自动同步：已关闭（点击开启）'}</button></div>
           <div class="tag-row">${countTags || '<span class="muted">暂无原始记录</span>'}</div>
           <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
@@ -1275,7 +1288,12 @@ async function boot() {
     item.disabled = true;
     const old = label.textContent;
     label.textContent = '同步中…';
-    try { await api('/api/sync', { method: 'POST' }); toast('已推进一批同步'); await loadViews(); await render(); }
+    try {
+      const r = await api('/api/sync', { method: 'POST' });
+      const p = syncProgressOf(r.cursor);
+      toast(p ? `已推进：${p.short}` : '已推进一批同步');
+      await loadViews(); await render();
+    }
     catch (e) { toast('同步失败：' + e.message); label.textContent = old; }
     finally { item.disabled = false; }
   };
