@@ -353,6 +353,30 @@ async function render() {
       return `${mm.slice(0, 4)}-${mm.slice(4, 6)} 月报 ${num(reported, 1)} km / 行程 ${num(measured, 1)} km（差 ${num(diff, 1)} km）`;
     }).filter(Boolean);
     const provisionalText = provisionalMonths.map(x => `${x.month.slice(0, 4)}-${x.month.slice(4, 6)}（${num(x.commonStats.monthMileage, 1)} km）`).join('、');
+    const scoreData = V.drivingScores || null;
+    const scoreItems = Array.isArray(scoreData?.items) ? scoreData.items : [];
+    const scoreSummaryHtml = scoreData && scoreData.tripCount > 0 && scoreItems.length ? `<div class="card score-summary">
+      <div class="card-head"><h3>驾驶评分汇总</h3><span class="card-meta">全部 ${esc(scoreData.tripCount)} 条行程平均 · 原始分项满分 100</span></div>
+      <div class="score-summary-body">
+        <div class="score-overall">
+          <div class="score-ring" style="--score:${Math.max(0, Math.min(100, nfin(scoreData.overallAvg) || 0))}">
+            <div class="score-ring-inner"><b>${esc(num(scoreData.overallAvg, 1))}</b><span>五项均分</span></div>
+          </div>
+        </div>
+        <div class="score-dims">
+          ${scoreItems.map(x => {
+            const avg = nfin(x.avg);
+            if (avg == null) return '';
+            const width = Math.max(0, Math.min(100, avg));
+            return `<div class="score-dim">
+              <div class="score-dim-head"><span>${esc(x.item)}</span><b>${esc(num(avg, 1))}</b></div>
+              <div class="score-track" role="img" aria-label="${esc(x.item)} 平均 ${esc(num(avg, 1))} 分"><i style="width:${width}%"></i></div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+      <p class="note">对已入库 ${esc(scoreData.tripCount)} 条含评分行程的 drivingPerformance 原始分项取算术平均（各维度等权，五项均分为各维度均分的平均），不是小米官方综合分。${scoreData.detailCount > scoreData.tripCount ? `另有 ${esc(scoreData.detailCount - scoreData.tripCount)} 条详情缺评分，未纳入平均。` : ''}行程页可点选单条行程查看评分明细。</p>
+    </div>` : '';
     const todayStart = new Date(nowCST() + 'T00:00:00+08:00').getTime();
     const since30 = Date.now() - 30 * 86400000;
     const t30 = trips.filter(t => Number(t.tripStartTime) > since30);
@@ -368,6 +392,7 @@ async function render() {
         ${kpi('充电次数', charges.length, '累计 ' + num(chargeEnergy) + ' kWh', '次')}
         ${kpi('行程列表', trips.length, detailCount < trips.length ? `已入库详情 ${detailCount} 条 · 待补 ${trips.length - detailCount} 条` : (detailCount > 0 ? `详情已齐（${detailCount} 条）` : (latestTrip ? dt(latestTrip.tripStartTime) : '按活跃日逐日补拉')), '条')}
       </div>
+      ${scoreSummaryHtml}
       <div class="card chart-card">
         <div class="card-head"><h3>累计里程增长曲线</h3><span class="card-meta">${totalMileage != null ? '当前 ' + num(totalMileage, 0) + ' km' : ''}${mileage?.statsThrough ? ' · 统计至 ' + esc(mileage.statsThrough) : ''}</span></div>
         <div id="mileageChart" class="mileage-wrap"></div>

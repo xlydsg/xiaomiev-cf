@@ -746,3 +746,34 @@ test('里程视图：缺月报的月份用行程列表日汇总补齐，实时�
   assert.equal(v.mileage.tripKm, 2.5);
   assert.equal(v.mileage.tripCount, 1);
 });
+
+test('驾驶评分汇总：全部行程分项取平均、保持维度顺序、缺评分详情不参与', async (t) => {
+  const s = await startLocalServer({
+    port: 0, host: '127.0.0.1', dbPath: path.join(tmpDir, 'driving-scores-test.db'),
+    envFilePath: null, credentials: { ADMIN_PASSWORD, AUTH_SECRET }, autoSync: false, log: false,
+  });
+  t.after(async () => { await s.close(); });
+  const scores = (a, b, c, d, e) => [{ item: '安全', score: a }, { item: '节能', score: b }, { item: '舒适', score: c }, { item: '智能', score: d }, { item: '文明', score: e }];
+  await saveRaw(s.env.DB, 'trip/detail', { tripId: 'score-trip-1', tripStartTime: '2026-12-25 10:00:00', drivingPerformance: scores(100, 100, 100, 100, 100) }, 'vid-score');
+  await saveRaw(s.env.DB, 'trip/detail', { tripId: 'score-trip-2', tripStartTime: '2026-12-26 09:00:00', drivingPerformance: scores(80, 60, 70, 90, 100) }, 'vid-score');
+  await saveRaw(s.env.DB, 'trip/detail', { tripId: 'score-trip-no-perf', tripStartTime: '2026-12-26 10:00:00', drivingPerformance: null }, 'vid-score');
+
+  const base = `http://127.0.0.1:${s.port}`;
+  const login = await fetch(base + '/api/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = cookieHeader(login.headers.get('set-cookie'));
+  const v = await (await fetch(base + '/api/views', { headers: { Cookie: cookie } })).json();
+  const ds = v.drivingScores;
+  assert.ok(ds, '首页视图应包含驾驶评分汇总');
+  assert.equal(ds.detailCount, 3, '详情总数包含没有评分的记录');
+  assert.equal(ds.tripCount, 2, '只有含有效评分的 2 条行程参与平均');
+  assert.equal(ds.overallAvg, 90, '(500 + 400) / 10');
+  assert.deepEqual(ds.items.map(x => x.item), ['安全', '节能', '舒适', '智能', '文明']);
+  assert.deepEqual(ds.items.map(x => x.avg), [90, 80, 85, 95, 100]);
+  assert.deepEqual(ds.items.map(x => x.count), [2, 2, 2, 2, 2]);
+  assert.equal(ds.items[0].min, 80);
+  assert.equal(ds.items[0].max, 100);
+});

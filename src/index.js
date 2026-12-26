@@ -29,6 +29,41 @@ async function isAutoSyncEnabled(env) {
   return row?.value === '1';
 }
 
+// 首页驾驶评分汇总：对已入库 trip/detail 的 drivingPerformance 分项取算术平均。
+// 仅接受 0~100 的数值；同一行程重复项不重复计权，不编造缺失项。
+const DRIVING_SCORE_ITEMS = ['安全', '节能', '舒适', '智能', '文明'];
+function summarizeDrivingScores(rows) {
+  const dimensions = new Map();
+  let detailCount = 0, tripCount = 0, totalSum = 0, totalCount = 0;
+  for (const row of rows || []) {
+    detailCount++;
+    let perf = row?.perf;
+    if (typeof perf === 'string') {
+      try { perf = JSON.parse(perf); } catch { perf = null; }
+    }
+    if (!Array.isArray(perf)) continue;
+    const seen = new Set();
+    let used = false;
+    for (const x of perf) {
+      const name = String(x?.item ?? '').trim();
+      const score = Number(x?.score);
+      if (!name || seen.has(name) || x?.score == null || x?.score === '' || !Number.isFinite(score) || score < 0 || score > 100) continue;
+      seen.add(name);
+      used = true;
+      let dim = dimensions.get(name);
+      if (!dim) { dim = { item: name, sum: 0, count: 0, min: score, max: score }; dimensions.set(name, dim); }
+      dim.sum += score; dim.count++; dim.min = Math.min(dim.min, score); dim.max = Math.max(dim.max, score);
+      totalSum += score; totalCount++;
+    }
+    if (used) tripCount++;
+  }
+  const rank = new Map(DRIVING_SCORE_ITEMS.map((name, i) => [name, i]));
+  const items = [...dimensions.values()]
+    .sort((a, b) => (rank.has(a.item) ? rank.get(a.item) : 99) - (rank.has(b.item) ? rank.get(b.item) : 99) || a.item.localeCompare(b.item, 'zh-CN'))
+    .map(d => ({ item: d.item, avg: Math.round((d.sum / d.count) * 100) / 100, count: d.count, min: d.min, max: d.max }));
+  return { detailCount, tripCount, overallAvg: totalCount ? Math.round((totalSum / totalCount) * 100) / 100 : null, items };
+}
+
 // 管理账号：用户名来自 D1 settings.admin_username 或 Secret ADMIN_USERNAME（默认 admin）
 // 密码摘要 = SHA256(AUTH_SECRET + ':' + 用户名 + ':' + 明文)，永不存明文
 // 兼容 v0.4~v0.5 旧摘要 SHA256(AUTH_SECRET + ':' + 明文) 与初始 Secret 密码
@@ -437,6 +472,10 @@ async function handleApi(request, env, url) {
     mileage.tripKm = Math.round(trips.reduce((s, t) => s + (Number(t.drivingMileage) || 0), 0) / 10) / 100;
     mileage.tripCount = trips.length;
     const counts = await env.DB.prepare('SELECT source, COUNT(*) AS n FROM raw_records GROUP BY source').all();
+    const scoreRows = await env.DB.prepare(
+      "SELECT json_extract(raw_json,'$.drivingPerformance') AS perf FROM raw_records WHERE source='trip/detail'"
+    ).all();
+    const drivingScores = summarizeDrivingScores(scoreRows.results || []);
     return json({
       vehicle: cars[0]?.data || null,
       status,
@@ -447,6 +486,7 @@ async function handleApi(request, env, url) {
       parking: spotRows[0]?.data || null,
       mileage,
       counts: counts.results || [],
+      drivingScores,
       cursor: await getState(env.DB, 'sync_cursor'),
     });
   }

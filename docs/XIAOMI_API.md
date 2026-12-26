@@ -160,6 +160,8 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 
 **累计里程曲线（`/api/views` 的 `mileage`）**：优先用 `queryMonthStats.dayStats.dayMileages` 的月报每日里程（km）逐日累加；对还没有月报、但已入库 `trip/list` 的月份，用每日 `summary.dayDrivingMileage`（米→km）暂补并记入 `provisionalMonths`，不改写原始记录。接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail, provisionalMonths, tripKm, tripCount }`；前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程（即使补齐后的最后一天就是今天，当日同 x 的尾点仍保留）。注意小米三套数字口径并不完全一致：月报 `commonStats.monthMileage`、行程列表/详情合计、实时里程表 `13.2.1` 可能有差额（例如未计入行程记录的短距离移动、月报更新时间差）；前端分别展示并说明，不能把差额直接当成“当月未汇总”或漏同步。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
 
+**首页驾驶评分汇总（`/api/views` 的 `drivingScores`）**：后台用 `json_extract(raw_json,'$.drivingPerformance')` 读取全部 `trip/detail`，仅统计 `score` 为 0~100 数值的条目（同一行程内同名维度去重），按行程分别累计再求算术平均；返回 `{ detailCount, tripCount, overallAvg, items:[{item,avg,count,min,max}] }`。`tripCount` 为至少含一个有效分项的行程数，`overallAvg` 为所有有效分项等权平均（五项均分），并非小米官方综合分；固定维度顺序为安全、节能、舒适、智能、文明，缺评分详情不参与均值。首页总览卡片据此渲染五项进度条和综合均分圆环。
+
 **行程之最（前端 `/api/extremes`）**：基于全部 `trip/detail` 用 SQL `json_extract` 仅取起止时间、里程、时长、均速、最高速与起终点，计算单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达（时刻 HH:mm，非日期）、最高速度、最快 / 最慢均速，并返回对应 `tripId` 供点击跳转行程。最高速度仅统计里程 ≥ 10 km 的行程，过滤短途 GPS 瞬时跳变（无符合条件行程时回退全量）。
 
 **地图渲染（前端 `/api/geo`）**：从 `trip/detail` 提取起终点经纬度与驾驶评分/能耗，从 `trip/track` 的 `locationTrack[]` 提取 GPS 轨迹点（足迹总览按 step=4 抽稀，行程详情按 `tripId` 取全量点）。注意：`trip/detail` 的起终点经纬度与轨迹首尾点存在数百米偏差，地图起终点标记实际取轨迹首尾点；两者都可点击显示地点名称。小米个别行程经纬度返回字符串 `'null'`，需在接口层过滤为 `null`。地图引擎默认 Leaflet + 高德公开瓦片（免 Key）；可选高德官方 JS API 2.0（Key 与安全密钥来自 Worker Secret `AMAP_KEY` / `AMAP_SECURITY_CODE`），设置页 `map_enabled` / `map_provider` 可开关与切换，关闭则不渲染地图。
